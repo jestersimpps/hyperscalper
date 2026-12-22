@@ -18,6 +18,7 @@ import { INTERVAL_TO_MS } from '@/lib/time-utils';
 import { getThemeColors } from '@/lib/theme-utils';
 import { useDebouncedCallback } from '@/lib/performance-utils';
 import ChartLegend from '@/components/ChartLegend';
+import ForecastResults from '@/components/ForecastScore';
 import {
   calculateMACD,
   calculateRSI,
@@ -32,15 +33,14 @@ import {
   detectRsiReversals,
   calculateTrendlines,
   calculateForecastFan,
-  computeOrderbookImbalance,
+  liveBookBias,
   computeTradeFlow,
-  computeScannerBias,
-  tuneForecastFromCandles,
+  liveScannerBias,
   type StochasticData,
   type DivergencePoint,
-  type ForecastTuningResult,
   type Trendlines,
 } from '@/lib/indicators';
+import { createForecastCalibrator, displayForecast } from '@/lib/forecast';
 import { getCandleTimeWindow } from '@/lib/time-utils';
 import { DEFAULT_CANDLE_COUNT } from '@/lib/constants';
 import { invertCandles } from '@/lib/candle-utils';
@@ -243,7 +243,7 @@ export default function ScalpingChart({ coin, interval, onPriceUpdate, onChartRe
   const ema3SeriesRef = useRef<ISeriesApi<'Line'> | null>(null);
   const stochSeriesRefsRef = useRef<Record<string, { k?: ISeriesApi<'Line'>; d: ISeriesApi<'Line'> }>>({});
   const macdSeriesRefsRef = useRef<Record<string, { line: ISeriesApi<'Line'>; signal: ISeriesApi<'Line'>; histogram: ISeriesApi<'Histogram'> }>>({});
-  const forecastSeriesRef = useRef<{ median: ISeriesApi<'Line'>; markers: ISeriesApi<'Line'>[] } | null>(null);
+  const forecastSeriesRef = useRef<{ median: ISeriesApi<'Line'>; bands: ISeriesApi<'Line'>[] } | null>(null);
   const projectionSeriesRef = useRef<{
     ema1: ISeriesApi<'Line'>;
     ema2: ISeriesApi<'Line'>;
@@ -254,7 +254,6 @@ export default function ScalpingChart({ coin, interval, onPriceUpdate, onChartRe
     support: ISeriesApi<'Line'>;
     resistance: ISeriesApi<'Line'>;
   } | null>(null);
-  const smoothedDeltasRef = useRef<number[] | null>(null);
   const stochReferenceLinesRef = useRef<IPriceLine[]>([]);
   const supportLineSeriesRef = useRef<ISeriesApi<'Line'>[]>([]);
   const resistanceLineSeriesRef = useRef<ISeriesApi<'Line'>[]>([]);
@@ -401,19 +400,20 @@ export default function ScalpingChart({ coin, interval, onPriceUpdate, onChartRe
         });
 
         const forecastMedianSeries = chart.addLineSeries({
-          color: 'transparent',
-          lineWidth: 1,
-          lineStyle: 0,
+          color: colors.accentBlue,
+          lineWidth: 2,
+          lineStyle: 2,
           lastValueVisible: false,
           priceLineVisible: false,
           crosshairMarkerVisible: false,
           autoscaleInfoProvider: () => null,
         });
 
-        const forecastArrowMarkerSeries = Array.from({ length: 5 }, () =>
+        const forecastBands = ['90', '90', '55', '55'].map(alpha =>
           chart.addLineSeries({
-            color: 'transparent',
+            color: colors.accentBlue + alpha,
             lineWidth: 1,
+            lineStyle: 1,
             lastValueVisible: false,
             priceLineVisible: false,
             crosshairMarkerVisible: false,
@@ -579,7 +579,7 @@ export default function ScalpingChart({ coin, interval, onPriceUpdate, onChartRe
         ema1SeriesRef.current = ema1Series;
         ema2SeriesRef.current = ema2Series;
         ema3SeriesRef.current = ema3Series;
-        forecastSeriesRef.current = { median: forecastMedianSeries, markers: forecastArrowMarkerSeries };
+        forecastSeriesRef.current = { median: forecastMedianSeries, bands: forecastBands };
         projectionSeriesRef.current = {
           ema1: projectionEma1Series,
           ema2: projectionEma2Series,
@@ -920,30 +920,24 @@ export default function ScalpingChart({ coin, interval, onPriceUpdate, onChartRe
     };
   }, [coin, showForecast]);
 
-  const forecastTuningRef = useRef<ForecastTuningResult | null>(null);
-  const tunedForKeyRef = useRef<string | null>(null);
+  const calibrate = useMemo(() => createForecastCalibrator(), []);
+  const calibration = useMemo(() => showForecast
+    ? calibrate(candles, INTERVAL_TO_MS[interval]) : null, [calibrate, candles, interval, showForecast]);
 
-  const hasEnoughCandlesForTune = displayCandles.length >= 150;
+  // Refresh expiry checks even if a feed stops emitting ticks.
+  const [freshnessTick, setFreshnessTick] = useState(0);
   useEffect(() => {
-    if (!showForecast) {
-      forecastTuningRef.current = null;
-      tunedForKeyRef.current = null;
-      return;
-    }
-    if (!hasEnoughCandlesForTune) return;
-    const key = `${coin}-${interval}`;
-    if (tunedForKeyRef.current === key) return;
-    forecastTuningRef.current = tuneForecastFromCandles(displayCandles, 5, 100);
-    tunedForKeyRef.current = key;
-  }, [coin, interval, showForecast, hasEnoughCandlesForTune, displayCandles]);
-
-  const orderbookSnapshot = useOrderbookStore((state) => state.books[coin]);
-  const btcOrderbookSnapshot = useOrderbookStore((state) => state.books['BTC']);
-
-  const recentTrades = useTradesStore((state) => state.trades[coin]);
-  const scannerResult = useScannerStore((state) =>
-    state.results.find((r) => r.symbol === coin)
-  );
+    if (!showForecast) return;
+    const timer = setInterval(() => setFreshnessTick(tick => tick + 1), 2000);
+    return () => clearInterval(timer);
+  }, [showForecast]);
+  const orderbookSnapshot = useOrderbookStore(state => showForecast ? state.books[coin] : undefined);
+  const btcOrderbookSnapshot = useOrderbookStore(state => showForecast && coin !== 'BTC' ? state.books.BTC : undefined);
+  const recentTrades = useTradesStore(state => showForecast ? state.trades[coin] : undefined);
+  const divergence = useScannerStore(state => showForecast
+    ? state.results.find(r => r.symbol === coin && r.divergences?.length) : undefined);
+  const alignment = useScannerStore(state => showForecast
+    ? state.results.find(r => r.symbol === coin && r.emaAlignments?.some(a => a.timeframe === interval)) : undefined);
 
   const closePrices = useMemo(() => displayCandles.map(c => c.close), [displayCandles]);
 
@@ -1021,75 +1015,27 @@ export default function ScalpingChart({ coin, interval, onPriceUpdate, onChartRe
     return [];
   }, [emaSettings.ema1.enabled, emaSettings.ema2.enabled, emaSettings.ema3.enabled, ema1, ema2, ema3, displayCandles]);
 
-  const forecastFan = useMemo(() => {
-    if (!showForecast || displayCandles.length < 5) return [];
+  const rawForecast = useMemo(() => {
+    if (!showForecast || candles.length < 5) return [];
     const intervalMs = INTERVAL_TO_MS[interval];
-    if (!intervalMs) return [];
-
-    const bestBid = orderbookSnapshot?.bestBid ?? null;
-    const bestAsk = orderbookSnapshot?.bestAsk ?? null;
-    const mid = bestBid != null && bestAsk != null ? (bestBid + bestAsk) / 2 : undefined;
-
-    const obImb = computeOrderbookImbalance(
-      orderbookSnapshot?.bids ?? [],
-      orderbookSnapshot?.asks ?? [],
-      10,
-      mid,
-    );
-    const isBtc = coin === 'BTC';
-    const btcMid = !isBtc && btcOrderbookSnapshot?.bestBid != null && btcOrderbookSnapshot?.bestAsk != null
-      ? (btcOrderbookSnapshot.bestBid + btcOrderbookSnapshot.bestAsk) / 2
-      : undefined;
-    const btcObImb = isBtc ? 0 : computeOrderbookImbalance(
-      btcOrderbookSnapshot?.bids ?? [],
-      btcOrderbookSnapshot?.asks ?? [],
-      10,
-      btcMid,
-    );
-    const flow = computeTradeFlow(recentTrades ?? []);
-    const scannerBias = computeScannerBias(
-      scannerResult?.divergences as DivergencePoint[] | undefined,
-      scannerResult?.emaAlignments,
-    );
-    const stoch = calculateStochasticMemoized(displayCandles, 14, 3, 3);
-    const lastK = stoch.length > 0 ? stoch[stoch.length - 1].k : 50;
-    const stochZ = (lastK - 50) / 50;
-
-    const tuned = forecastTuningRef.current;
-    return calculateForecastFan(displayCandles, {
-      horizon: 10,
-      intervalMs,
-      volMode: tuned?.volMode,
-      maxTiltSigmaFraction: tuned?.tiltCap,
-      weights: tuned
-        ? { obImb: 0.30, flowImb: 0.30, scannerBias: tuned.scannerWeight, stochZ: tuned.stochWeight, btcObImb: isBtc ? 0 : 0.15 }
-        : (isBtc ? { btcObImb: 0 } : undefined),
+    const now = Date.now();
+    const flow = computeTradeFlow(recentTrades ?? [], 50, 5, now);
+    const scannerBias = liveScannerBias(divergence, alignment, interval, now);
+    return calculateForecastFan(candles, {
+      intervalMs, calibration,
       biases: {
-        obImb,
+        obImb: liveBookBias(orderbookSnapshot, now),
         flowImb: flow.imbalance,
         scannerBias,
-        stochZ,
         toxicity: flow.toxicity,
-        btcObImb,
+        btcObImb: liveBookBias(btcOrderbookSnapshot, now),
       },
     });
-  }, [
-    showForecast,
-    displayCandles,
-    interval,
-    coin,
-    orderbookSnapshot?.bids,
-    orderbookSnapshot?.asks,
-    orderbookSnapshot?.bestBid,
-    orderbookSnapshot?.bestAsk,
-    btcOrderbookSnapshot?.bids,
-    btcOrderbookSnapshot?.asks,
-    btcOrderbookSnapshot?.bestBid,
-    btcOrderbookSnapshot?.bestAsk,
-    recentTrades,
-    scannerResult?.divergences,
-    scannerResult?.emaAlignments,
-  ]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- the timer expires stale signals on quiet feeds
+  }, [showForecast, candles, interval, calibration, orderbookSnapshot,
+    btcOrderbookSnapshot, recentTrades, divergence, alignment, freshnessTick]);
+  const reference = chartSettings.invertedMode ? candles[0]?.close : undefined;
+  const forecastFan = useMemo(() => displayForecast(rawForecast, reference), [rawForecast, reference]);
 
   const rafRef = useRef<number | null>(null);
   const pendingUpdateRef = useRef(false);
@@ -1269,87 +1215,38 @@ export default function ScalpingChart({ coin, interval, onPriceUpdate, onChartRe
   useEffect(() => {
     if (!chartReady || !forecastSeriesRef.current) return;
     const ref = forecastSeriesRef.current;
-
-    if (!showForecast || forecastFan.length === 0 || displayCandles.length === 0) {
+    const anchor = displayCandles.at(-1);
+    if (!showForecast || !anchor || !forecastFan.length) {
+      ref.median.setMarkers([]);
       ref.median.setData([]);
-      ref.markers.forEach((s) => {
-        s.setData([]);
-        s.setMarkers([]);
-      });
+      ref.bands.forEach(series => series.setData([]));
       return;
     }
 
-    updateChartWithRAF(() => {
-      const ref2 = forecastSeriesRef.current;
-      if (!ref2) return;
-      const colors = getThemeColors();
-      const lastCandle = displayCandles[displayCandles.length - 1];
-
-      const intervalSec = Math.max(1, INTERVAL_TO_MS[interval] / 1000);
-      const lookback = Math.min(50, displayCandles.length);
-      const recent = displayCandles.slice(-lookback);
-      const volPerSec = recent
-        .map((c) => (c.volume ?? 0) / intervalSec)
-        .filter((v) => Number.isFinite(v) && v > 0)
-        .sort((a, b) => a - b);
-      const currentVps = (lastCandle.volume ?? 0) / intervalSec;
-      let strength = 0.2;
-      if (volPerSec.length >= 5 && currentVps > 0) {
-        const idx = volPerSec.findIndex((v) => v >= currentVps);
-        strength = idx === -1 ? 1 : idx / volPerSec.length;
-      }
-      strength = Math.max(0.05, Math.min(1, strength));
-
-      const baseHorizon = forecastFan.length;
-      const maxExtension = baseHorizon;
-      const extraBars = Math.round(strength * maxExtension);
-
-      const median: { time: Time; value: number }[] = [
-        { time: (lastCandle.time / 1000) as Time, value: lastCandle.close },
-      ];
-      for (const p of forecastFan) {
-        median.push({ time: (p.time / 1000) as Time, value: p.median });
-      }
-
-      let tipTimeMs = forecastFan[baseHorizon - 1].time;
-      let tipMedian = forecastFan[baseHorizon - 1].median;
-      if (extraBars > 0 && baseHorizon >= 2) {
-        const stepRatio = forecastFan[baseHorizon - 1].median / forecastFan[baseHorizon - 2].median;
-        const stepMs = forecastFan[baseHorizon - 1].time - forecastFan[baseHorizon - 2].time;
-        for (let i = 1; i <= extraBars; i++) {
-          tipTimeMs += stepMs;
-          tipMedian *= stepRatio;
-          median.push({ time: (tipTimeMs / 1000) as Time, value: tipMedian });
-        }
-      }
-      ref2.median.setData(median);
-
-      const tip = { time: tipTimeMs, median: tipMedian };
-
-      const goingUp = tip.median >= lastCandle.close;
-      const arrowColor = goingUp ? colors.statusBullish : colors.statusBearish;
-      const tipTime = (tip.time / 1000) as Time;
-
-
-      ref2.markers.forEach((s, i) => {
-        if (i === 0) {
-          s.setData([{ time: tipTime, value: tip.median }]);
-          s.setMarkers([
-            {
-              time: tipTime,
-              position: goingUp ? 'aboveBar' : 'belowBar',
-              shape: goingUp ? 'arrowUp' : 'arrowDown',
-              color: arrowColor,
-            },
-          ]);
-        } else {
-          s.setData([]);
-          s.setMarkers([]);
-        }
+    // Use an independent frame so a simultaneous history update cannot drop the fan.
+    const frame = requestAnimationFrame(() => {
+      if (forecastSeriesRef.current !== ref) return;
+      const keys = ['median', 'upper1', 'lower1', 'upper2', 'lower2'] as const;
+      [ref.median, ...ref.bands].forEach((series, index) => {
+        const key = keys[index];
+        series.setData([
+          { time: (anchor.time / 1000) as Time, value: anchor.close },
+          ...forecastFan.map(p => ({ time: (p.time / 1000) as Time, value: p[key] })),
+        ]);
       });
+      const colors = getThemeColors();
+      const tip = forecastFan.at(-1)!;
+      const move = tip.median - anchor.close;
+      const noise = (tip.upper1 - tip.lower1) / 2;
+      ref.median.setMarkers(Math.abs(move) > noise * 0.15 ? [{
+        time: (tip.time / 1000) as Time,
+        position: move > 0 ? 'aboveBar' : 'belowBar',
+        shape: move > 0 ? 'arrowUp' : 'arrowDown',
+        color: move > 0 ? colors.statusBullish : colors.statusBearish,
+      }] : []);
     });
-  }, [chartReady, showForecast, forecastFan, displayCandles, interval, updateChartWithRAF]);
-
+    return () => cancelAnimationFrame(frame);
+  }, [chartReady, showForecast, forecastFan, displayCandles]);
 
   // MACD multi-timeframe data update
   useEffect(() => {
@@ -1608,7 +1505,6 @@ export default function ScalpingChart({ coin, interval, onPriceUpdate, onChartRe
 
     if (!showForecast || displayCandles.length === 0) {
       clearAll();
-      smoothedDeltasRef.current = null;
       return;
     }
 
@@ -1628,18 +1524,7 @@ export default function ScalpingChart({ coin, interval, onPriceUpdate, onChartRe
       }
       const lastCandle = displayCandles[displayCandles.length - 1];
       const startTimeMs = lastCandle.time;
-      const liveMedians = forecastFan.map((p) => p.median);
-      const liveAnchor = lastCandle.close;
-      const liveDeltas = liveMedians.map((m) => m / liveAnchor - 1);
-      const SMOOTH_ALPHA = 0.05;
-      const prev = smoothedDeltasRef.current;
-      const smoothedDeltas =
-        prev && prev.length === liveDeltas.length
-          ? liveDeltas.map((d, k) => SMOOTH_ALPHA * d + (1 - SMOOTH_ALPHA) * prev[k])
-          : liveDeltas.slice();
-      smoothedDeltasRef.current = smoothedDeltas;
-      const baseDelta = smoothedDeltas[0];
-      const forecastCloses = smoothedDeltas.map((d) => liveAnchor * (1 + d - baseDelta));
+      const forecastCloses = forecastFan.map(p => p.median);
       type Pt = { time: number; value: number };
       const SPLINE_SMOOTH_ALPHA = 0.45;
       const smoothPts = (pts: Pt[]): Pt[] => {
@@ -1736,7 +1621,7 @@ export default function ScalpingChart({ coin, interval, onPriceUpdate, onChartRe
     };
     const raf = requestAnimationFrame(run);
     return () => cancelAnimationFrame(raf);
-  }, [chartReady, showForecast, forecastFan, displayCandles, interval, ema1, ema2, ema3, trendlines, closePrices, emaSettings, macdSettings, stochasticSettings, updateChartWithRAF]);
+  }, [chartReady, showForecast, forecastFan, displayCandles, interval, ema1, ema2, ema3, trendlines, closePrices, emaSettings, macdSettings, stochasticSettings]);
 
   useEffect(() => {
     if (!chartReady || !chartRef.current || trendlines.supportLine.length === 0) {
@@ -2062,7 +1947,10 @@ export default function ScalpingChart({ coin, interval, onPriceUpdate, onChartRe
       <div className="relative flex-1 min-h-0">
         <div ref={chartContainerRef} className="absolute inset-0" />
       </div>
-      <div className="mt-1 flex gap-3 text-[9px] items-center">
+      <div className="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-[9px] items-center">
+        {showForecast && chartReady && (
+          <ForecastResults key={candleKey} candles={candles} intervalMs={INTERVAL_TO_MS[interval]} tip={rawForecast.at(-1)} />
+        )}
         <ChartLegend className="flex-shrink-0" />
         {emaSettings.ema1.enabled && (
           <div className="flex items-center gap-1">

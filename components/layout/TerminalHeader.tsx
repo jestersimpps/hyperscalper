@@ -73,7 +73,7 @@ export default function TerminalHeader({ coin, onRefreshCharts, onAutoZoom, onZo
                 ? 'bg-primary/20 text-primary border-2 border-primary'
                 : 'bg-bg-secondary text-primary-muted border-2 border-frame hover:text-primary hover:bg-primary/10'
             }`}
-            title="Toggle predicted price fan (median + 1σ/2σ bands) extending forward from the last candle"
+            title="10-candle forecast with estimated 68% and 95% ranges. Small moves have no direction arrow."
           >
             Forecast
           </button>
