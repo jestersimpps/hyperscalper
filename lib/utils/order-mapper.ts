@@ -11,20 +11,17 @@ export function mapHyperliquidOrder(order: FrontendOrder): Order {
   if (order.isTrigger && order.triggerPx) {
     price = parseFloat(order.triggerPx);
 
-    if (order.isPositionTpsl) {
-      const ot = order.orderType?.toLowerCase() || '';
-      if (ot.includes('stop market') || (order.reduceOnly && !side)) {
-        orderType = 'stop';
-      } else {
-        orderType = 'tp';
-      }
-    } else if (order.orderType) {
-      const ot = order.orderType.toLowerCase();
-      if (ot.includes('stop')) {
-        orderType = 'stop';
-      } else {
-        orderType = 'trigger';
-      }
+    if (order.reduceOnly || order.isPositionTpsl) {
+      const label = order.orderType?.toLowerCase() ?? '';
+      // Position triggers may use a generic Market label. The trigger
+      // direction distinguishes a stop from a target after breakeven.
+      const condition = order.triggerCondition?.toLowerCase() ?? '';
+      const stopDirection = side === 'sell' ? /below|</ : /above|>/;
+      if (label.includes('stop')) orderType = 'stop';
+      else if (label.includes('take profit') || label.includes('takeprofit')) orderType = 'tp';
+      else if (stopDirection.test(condition)) orderType = 'stop';
+      else if (/above|below|[<>]/.test(condition) || order.isPositionTpsl) orderType = 'tp';
+      else orderType = 'trigger';
     } else {
       orderType = 'trigger';
     }
@@ -40,6 +37,7 @@ export function mapHyperliquidOrder(order: FrontendOrder): Order {
     price,
     size,
     orderType,
+    reduceOnly: order.reduceOnly || order.isPositionTpsl,
     timestamp: order.timestamp || Date.now(),
   };
 }

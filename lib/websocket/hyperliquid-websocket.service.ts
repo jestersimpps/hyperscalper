@@ -48,6 +48,8 @@ export class HyperliquidWebSocketService implements ExchangeWebSocketService {
   private eventClient: EventClient | null = null;
   private subscriptions: Map<string, Subscription> = new Map();
   private isInitialized = false;
+  private sequence = 0;
+  private pending = new Set<string>();
   private wsUrl: string;
 
   constructor(isTestnet: boolean = false) {
@@ -76,12 +78,15 @@ export class HyperliquidWebSocketService implements ExchangeWebSocketService {
 
       const socket = this.wsTransport.socket;
       socket.addEventListener('open', () => {
+        if (this.wsTransport?.socket !== socket) return;
         useWebSocketStatusStore.getState().setOverallStatus('connected');
       });
       socket.addEventListener('close', () => {
+        if (this.wsTransport?.socket !== socket) return;
         useWebSocketStatusStore.getState().setOverallStatus('connecting');
       });
       socket.addEventListener('error', () => {
+        if (this.wsTransport?.socket !== socket) return;
         useWebSocketStatusStore.getState().setOverallStatus('error');
       });
     } catch (error) {
@@ -91,16 +96,18 @@ export class HyperliquidWebSocketService implements ExchangeWebSocketService {
   }
 
   subscribeToCandles(params: CandleSubscriptionParams, callback: CandleCallback): string {
-    const subscriptionId = `candle_${params.coin}_${params.interval}_${Date.now()}`;
+    const subscriptionId = `candle_${params.coin}_${params.interval}_${++this.sequence}`;
 
+    this.pending.add(subscriptionId);
     this.initialize().then(() => {
-      if (!this.eventClient) {
+      if (!this.pending.delete(subscriptionId) || !this.eventClient) {
         return;
       }
 
       const unsubscribeFn = this.eventClient.candle(
         { coin: params.coin, interval: params.interval },
         (candle: Candle) => {
+          if (!this.subscriptions.has(subscriptionId)) return;
           try {
             const open = parseFloat(candle.o);
             const high = parseFloat(candle.h);
@@ -139,22 +146,27 @@ export class HyperliquidWebSocketService implements ExchangeWebSocketService {
       };
 
       this.subscriptions.set(subscriptionId, subscription);
-    }).catch(() => {});
+      void unsubscribeFn.catch(() => {
+        if (this.subscriptions.delete(subscriptionId)) useWebSocketStatusStore.getState().setOverallStatus('error');
+      });
+    }).catch(() => { this.pending.delete(subscriptionId); });
 
     return subscriptionId;
   }
 
   subscribeToTrades(params: TradeSubscriptionParams, callback: TradeCallback): string {
-    const subscriptionId = `trade_${params.coin}_${Date.now()}`;
+    const subscriptionId = `trade_${params.coin}_${++this.sequence}`;
 
+    this.pending.add(subscriptionId);
     this.initialize().then(() => {
-      if (!this.eventClient) {
+      if (!this.pending.delete(subscriptionId) || !this.eventClient) {
         return;
       }
 
       const unsubscribeFn = this.eventClient.trades(
         { coin: params.coin },
         (trades: WsTrade[]) => {
+          if (!this.subscriptions.has(subscriptionId)) return;
           try {
             const decimals = useSymbolMetaStore.getState().getDecimals(params.coin);
             const tradeBatch = trades.map((trade: WsTrade): TradeData => {
@@ -185,21 +197,26 @@ export class HyperliquidWebSocketService implements ExchangeWebSocketService {
       };
 
       this.subscriptions.set(subscriptionId, subscription);
-    }).catch(() => {});
+      void unsubscribeFn.catch(() => {
+        if (this.subscriptions.delete(subscriptionId)) useWebSocketStatusStore.getState().setOverallStatus('error');
+      });
+    }).catch(() => { this.pending.delete(subscriptionId); });
 
     return subscriptionId;
   }
 
   subscribeToAllMids(callback: AllMidsCallback): string {
-    const subscriptionId = `allmids_${Date.now()}`;
+    const subscriptionId = `allmids_${++this.sequence}`;
 
+    this.pending.add(subscriptionId);
     this.initialize().then(() => {
-      if (!this.eventClient) {
+      if (!this.pending.delete(subscriptionId) || !this.eventClient) {
         return;
       }
 
       const unsubscribeFn = this.eventClient.allMids(
         (data: { mids: { [coin: string]: string } }) => {
+          if (!this.subscriptions.has(subscriptionId)) return;
           try {
             const prices: AllMidsData = {};
             Object.entries(data.mids).forEach(([coin, price]) => {
@@ -221,16 +238,20 @@ export class HyperliquidWebSocketService implements ExchangeWebSocketService {
       };
 
       this.subscriptions.set(subscriptionId, subscription);
-    }).catch(() => {});
+      void unsubscribeFn.catch(() => {
+        if (this.subscriptions.delete(subscriptionId)) useWebSocketStatusStore.getState().setOverallStatus('error');
+      });
+    }).catch(() => { this.pending.delete(subscriptionId); });
 
     return subscriptionId;
   }
 
   subscribeToOrderbook(params: OrderbookSubscriptionParams, callback: OrderbookCallback): string {
-    const subscriptionId = `orderbook_${params.coin}_${Date.now()}`;
+    const subscriptionId = `orderbook_${params.coin}_${++this.sequence}`;
 
+    this.pending.add(subscriptionId);
     this.initialize().then(() => {
-      if (!this.eventClient) {
+      if (!this.pending.delete(subscriptionId) || !this.eventClient) {
         return;
       }
 
@@ -243,6 +264,7 @@ export class HyperliquidWebSocketService implements ExchangeWebSocketService {
       const unsubscribeFn = this.eventClient.l2Book(
         l2Args,
         (book: BookSnapshot) => {
+          if (!this.subscriptions.has(subscriptionId)) return;
           try {
             const rawBids = book.levels?.[0] ?? [];
             const rawAsks = book.levels?.[1] ?? [];
@@ -289,19 +311,23 @@ export class HyperliquidWebSocketService implements ExchangeWebSocketService {
       };
 
       this.subscriptions.set(subscriptionId, subscription);
-    }).catch(() => {});
+      void unsubscribeFn.catch(() => {
+        if (this.subscriptions.delete(subscriptionId)) useWebSocketStatusStore.getState().setOverallStatus('error');
+      });
+    }).catch(() => { this.pending.delete(subscriptionId); });
 
     return subscriptionId;
   }
 
   unsubscribe(subscriptionId: string): void {
+    this.pending.delete(subscriptionId);
     const subscription = this.subscriptions.get(subscriptionId);
     if (subscription) {
       try {
         if (typeof subscription.unsubscribeFn === 'function') {
           subscription.unsubscribeFn();
         } else if (subscription.unsubscribeFn instanceof Promise) {
-          subscription.unsubscribeFn.then(sub => sub.unsubscribe());
+          void subscription.unsubscribeFn.then(sub => sub.unsubscribe()).catch(() => {});
         }
       } catch {
         // Error unsubscribing
@@ -311,16 +337,8 @@ export class HyperliquidWebSocketService implements ExchangeWebSocketService {
   }
 
   disconnect(): void {
-    this.subscriptions.forEach(sub => {
-      try {
-        if (typeof sub.unsubscribeFn === 'function') {
-          sub.unsubscribeFn();
-        }
-      } catch {
-        // Error during cleanup
-      }
-    });
-    this.subscriptions.clear();
+    this.pending.clear();
+    for (const id of this.subscriptions.keys()) this.unsubscribe(id);
 
     if (this.wsTransport) {
       try {

@@ -9,6 +9,8 @@ export interface Order {
   size: number;
   orderType: OrderType;
   timestamp: number;
+  reduceOnly?: boolean;
+  awaitingResponse?: boolean;
   isOptimistic?: boolean;
   tempId?: string;
   isPendingCancellation?: boolean;

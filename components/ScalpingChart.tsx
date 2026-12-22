@@ -6,6 +6,7 @@ import type { CandleData, TimeInterval } from '@/types';
 import type { Position } from '@/models/Position';
 import type { Order } from '@/models/Order';
 import type { StochasticVariantConfig } from '@/models/Settings';
+import { useShallow } from 'zustand/react/shallow';
 import { useCandleStore } from '@/stores/useCandleStore';
 import { useSettingsStore } from '@/stores/useSettingsStore';
 import { useSymbolMetaStore } from '@/stores/useSymbolMetaStore';
@@ -299,7 +300,11 @@ export default function ScalpingChart({ coin, interval, onPriceUpdate, onChartRe
     .map(([k]) => k)
     .join(',');
 
-  const storeMacdCandles = useCandleStore((state) => state.candles);
+  const storeMacdCandles = useCandleStore(useShallow(state =>
+    Object.fromEntries((isExternalData ? [] : enabledMacdTimeframes).map(tf => [
+      tf, state.candles[`${coin}-${tf}`],
+    ]))
+  ));
   const allMacdCandles = isExternalData && macdCandleData ? macdCandleData : storeMacdCandles;
 
   useEffect(() => {
@@ -1145,7 +1150,7 @@ export default function ScalpingChart({ coin, interval, onPriceUpdate, onChartRe
   useEffect(() => {
     detectDivergencesDebounced();
     // eslint-disable-next-line react-hooks/exhaustive-deps -- debounced callback is stable; listing inputs that should trigger redetection
-  }, [displayCandles, simplifiedView, stochasticSettings.showMultiVariant, stochasticSettings.showDivergence, stochasticSettings.variants, interval, candles, isExternalData, allMacdCandles, coin, chartSettings]);
+  }, [displayCandles, simplifiedView, stochasticSettings.showMultiVariant, stochasticSettings.showDivergence, stochasticSettings.variants, interval, candles, isExternalData, coin, chartSettings]);
 
   useEffect(() => {
     if (!chartReady || !candleSeriesRef.current || displayCandles.length === 0) return;
@@ -1259,7 +1264,7 @@ export default function ScalpingChart({ coin, interval, onPriceUpdate, onChartRe
       onPriceUpdate(lastCandle.close);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps -- markers/RAF callback intentionally not in deps to avoid re-runs that would reset chart data on every marker recompute
-  }, [displayCandles, chartReady, onPriceUpdate, ema1, ema2, ema3, macdResult, rsi, emaSettings.ema1.enabled, emaSettings.ema2.enabled, emaSettings.ema3.enabled, stochasticSettings.showMultiVariant, stochasticSettings.showDivergence, stochasticSettings.variants, interval, allMacdCandles, coin, isExternalData, chartSettings]);
+  }, [displayCandles, chartReady, onPriceUpdate, ema1, ema2, ema3, macdResult, rsi, emaSettings.ema1.enabled, emaSettings.ema2.enabled, emaSettings.ema3.enabled, stochasticSettings.showMultiVariant, stochasticSettings.showDivergence, stochasticSettings.variants, interval, coin, isExternalData, chartSettings]);
 
   useEffect(() => {
     if (!chartReady || !forecastSeriesRef.current) return;
@@ -1354,7 +1359,7 @@ export default function ScalpingChart({ coin, interval, onPriceUpdate, onChartRe
     const colors = getThemeColors();
 
     enabledMacdTimeframes.forEach((timeframe) => {
-      const macdCandles = isExternalData ? allMacdCandles[timeframe] : allMacdCandles[`${coin}-${timeframe}` as TimeInterval];
+      const macdCandles = allMacdCandles[timeframe];
       if (!macdCandles || macdCandles.length === 0) return;
 
       const config = macdSettings.timeframes?.[timeframe as keyof typeof macdSettings.timeframes];
@@ -1388,7 +1393,7 @@ export default function ScalpingChart({ coin, interval, onPriceUpdate, onChartRe
       }
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps -- enabledMacdTimeframes via stable string key; chartSettings/invertedMode/simplifiedView are gated higher up
-  }, [chartReady, enabledMacdTimeframesKey, allMacdCandles, macdSettings, coin, isExternalData]);
+  }, [chartReady, enabledMacdTimeframesKey, allMacdCandles, macdSettings, coin, isExternalData, chartSettings.invertedMode, simplifiedView]);
 
   // Stochastic data update (simple for simplified view, multi-variant otherwise)
   useEffect(() => {
@@ -1447,7 +1452,7 @@ export default function ScalpingChart({ coin, interval, onPriceUpdate, onChartRe
       stochSeriesRefsRef.current[variantName].d.setMarkers(stochMarkers);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps -- hideStochastic gated via early return
-  }, [chartReady, displayCandles, interval, allMacdCandles, stochasticSettings, chartSettings, coin, isExternalData, simplifiedView, simpleStochastic]);
+  }, [chartReady, displayCandles, interval, stochasticSettings, chartSettings, coin, isExternalData, simplifiedView, simpleStochastic]);
 
   // Simple stochastic reference lines (20 and 80)
   useEffect(() => {

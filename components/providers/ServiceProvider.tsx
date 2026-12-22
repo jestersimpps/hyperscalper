@@ -14,48 +14,61 @@ import { useScannerStore } from '@/stores/useScannerStore';
 import { useSymbolVolatilityStore } from '@/stores/useSymbolVolatilityStore';
 import { useGlobalPollingStore } from '@/stores/useGlobalPollingStore';
 import { useSymbolCandlesStore } from '@/stores/useSymbolCandlesStore';
+import { useTradesStore } from '@/stores/useTradesStore';
+import { useOrderbookStore } from '@/stores/useOrderbookStore';
+import { useSidebarPricesStore } from '@/stores/useSidebarPricesStore';
+import { useMarketRegimeStore } from '@/stores/useMarketRegimeStore';
+import { useWebSocketStatusStore } from '@/stores/useWebSocketStatusStore';
+import { resetWebSocketNetwork } from '@/lib/websocket/websocket-singleton';
 
-export function ServiceProvider({ children }: { children: React.ReactNode }) {
-  const addressFromUrl = useAddressFromUrl();
-  const service = useHyperliquidService(addressFromUrl || undefined);
-  const setPositionService = usePositionStore((state) => state.setService);
-  const fetchAndStoreAllOpenPositions = usePositionStore((state) => state.fetchAndStoreAllOpenPositions);
-  const setMetaService = useSymbolMetaStore((state) => state.setService);
-  const fetchMetadata = useSymbolMetaStore((state) => state.fetchMetadata);
-  const setOrderService = useOrderStore((state) => state.setService);
-  const setCandleService = useCandleStore((state) => state.setService);
-  const setTradingService = useTradingStore((state) => state.setService);
-  const setTopSymbolsService = useTopSymbolsStore((state) => state.setService);
-  const setUserFillsService = useUserFillsStore((state) => state.setService);
-  const setScannerService = useScannerStore((state) => state.setService);
-  const setVolatilityService = useSymbolVolatilityStore((state) => state.setService);
-  const setGlobalPollingService = useGlobalPollingStore((state) => state.setService);
-  const setSymbolCandlesService = useSymbolCandlesStore((state) => state.setService);
+function resetSession() {
+  useGlobalPollingStore.getState().stopGlobalPolling();
+  useScannerStore.getState().stopAutoScan();
+  resetWebSocketNetwork(false);
+  // Discard account snapshots, prices and subscription handles together.
+  useGlobalPollingStore.setState(useGlobalPollingStore.getInitialState());
+  useTradingStore.setState(useTradingStore.getInitialState());
+  usePositionStore.setState(usePositionStore.getInitialState());
+  useOrderStore.setState(useOrderStore.getInitialState());
+  useUserFillsStore.setState(useUserFillsStore.getInitialState());
+  useCandleStore.setState(useCandleStore.getInitialState());
+  useTopSymbolsStore.setState(useTopSymbolsStore.getInitialState());
+  useScannerStore.setState(useScannerStore.getInitialState());
+  useSymbolMetaStore.setState(useSymbolMetaStore.getInitialState());
+  useSymbolVolatilityStore.setState(useSymbolVolatilityStore.getInitialState());
+  useSymbolCandlesStore.setState(useSymbolCandlesStore.getInitialState());
+  useTradesStore.setState(useTradesStore.getInitialState());
+  useOrderbookStore.setState(useOrderbookStore.getInitialState());
+  useSidebarPricesStore.setState(useSidebarPricesStore.getInitialState());
+  useWebSocketStatusStore.setState(useWebSocketStatusStore.getInitialState());
+  useMarketRegimeStore.getState().reset();
+}
+
+export function ServiceProvider({ children, minimal = false }: { children: React.ReactNode; minimal?: boolean }) {
+  const address = useAddressFromUrl();
+  const service = useHyperliquidService(address || undefined);
+  const installed = useCandleStore(state => state.service);
 
   useEffect(() => {
-    console.log('[ServiceProvider] Service changed, updating all stores');
-    if (!service) {
-      console.log('[ServiceProvider] No service available (credentials or wallet address not set)');
-      return;
+    if (!service) return;
+    resetWebSocketNetwork(service.isTestnet);
+    useSymbolMetaStore.getState().setService(service);
+    useCandleStore.getState().setService(service);
+    void useSymbolMetaStore.getState().fetchMetadata();
+    if (!minimal) {
+      usePositionStore.getState().setService(service);
+      useOrderStore.getState().setService(service);
+      useTradingStore.getState().setService(service);
+      useTopSymbolsStore.getState().setService(service);
+      useUserFillsStore.getState().setService(service);
+      useScannerStore.getState().setService(service);
+      useSymbolVolatilityStore.getState().setService(service);
+      useSymbolCandlesStore.getState().setService(service);
+      useGlobalPollingStore.getState().setService(service);
     }
+    return resetSession;
+  }, [service, minimal]);
 
-    setPositionService(service);
-    setMetaService(service);
-    setOrderService(service);
-    setCandleService(service);
-    setTradingService(service);
-    setTopSymbolsService(service);
-    setUserFillsService(service);
-    setScannerService(service);
-    setVolatilityService(service);
-    setGlobalPollingService(service);
-    setSymbolCandlesService(service);
-
-    fetchMetadata();
-    fetchAndStoreAllOpenPositions();
-    // Zustand setters/fetchers are stable; only react to service changes.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [service]);
-
-  return <>{children}</>;
+  // Mount subscribers only after the correct network is installed.
+  return installed === service ? <>{children}</> : null;
 }

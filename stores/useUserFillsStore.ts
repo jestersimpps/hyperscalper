@@ -172,7 +172,7 @@ export const useUserFillsStore = create<UserFillsStore>((set, get) => ({
   dailySummaries: [],
 
   setService: (service) => {
-    set({ service });
+    if (get().service !== service) set({ ...useUserFillsStore.getInitialState(), service });
   },
 
   setSelectedDate: (date) => {
@@ -191,12 +191,14 @@ export const useUserFillsStore = create<UserFillsStore>((set, get) => ({
     try {
       const { startTime, endTime } = getTodayTimestamps();
       const fills = await service.getUserFillsByTime(startTime, endTime);
+      if (get().service !== service) return;
 
       set({
         fills: fills.sort((a, b) => b.time - a.time),
         loading: false
       });
     } catch (error) {
+      if (get().service !== service) return;
       set({
         error: error instanceof Error ? error.message : 'Failed to fetch fills',
         loading: false
@@ -215,12 +217,14 @@ export const useUserFillsStore = create<UserFillsStore>((set, get) => ({
 
     try {
       const fills = await service.getUserFillsByTime(startTime, endTime);
+      if (get().service !== service) return;
 
       set({
         fills: fills.sort((a, b) => b.time - a.time),
         loading: false
       });
     } catch (error) {
+      if (get().service !== service) return;
       set({
         error: error instanceof Error ? error.message : 'Failed to fetch fills',
         loading: false
@@ -240,12 +244,14 @@ export const useUserFillsStore = create<UserFillsStore>((set, get) => ({
     try {
       const { startTime, endTime } = getDateTimestamps(selectedDate);
       const fills = await service.getUserFillsByTime(startTime, endTime);
+      if (get().service !== service) return;
 
       set({
         fills: fills.sort((a, b) => b.time - a.time),
         loading: false
       });
     } catch (error) {
+      if (get().service !== service) return;
       set({
         error: error instanceof Error ? error.message : 'Failed to fetch fills',
         loading: false
@@ -283,6 +289,7 @@ export const useUserFillsStore = create<UserFillsStore>((set, get) => ({
     try {
       const { startTime, endTime } = getMonthTimestamps(selectedMonth);
       const fills = await service.getUserFillsByTime(startTime, endTime);
+      if (get().service !== service) return;
 
       const summaries = calculateDailySummaries(fills);
 
@@ -292,6 +299,7 @@ export const useUserFillsStore = create<UserFillsStore>((set, get) => ({
         loading: false
       });
     } catch (error) {
+      if (get().service !== service) return;
       set({
         error: error instanceof Error ? error.message : 'Failed to fetch month fills',
         loading: false

@@ -26,7 +26,7 @@ export const useSymbolMetaStore = create<SymbolMetaStore>((set, get) => ({
   service: null,
 
   setService: (service: HyperliquidService) => {
-    set({ service });
+    set({ service, metadata: {} });
   },
 
   fetchMetadata: async () => {
@@ -40,6 +40,7 @@ export const useSymbolMetaStore = create<SymbolMetaStore>((set, get) => ({
 
     try {
       const data = await service.getMeta();
+      if (get().service !== service) return;
 
       if (!data.universe || !Array.isArray(data.universe)) {
         throw new Error('Invalid metadata response');
@@ -52,6 +53,7 @@ export const useSymbolMetaStore = create<SymbolMetaStore>((set, get) => ({
 
       set({ metadata, loading: false });
     } catch (error) {
+      if (get().service !== service) return;
       set({
         error: error instanceof Error ? error.message : 'Unknown error',
         loading: false

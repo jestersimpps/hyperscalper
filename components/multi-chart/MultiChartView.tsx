@@ -4,27 +4,30 @@ import { useMemo, useEffect } from 'react';
 import MultiTimeframeChart from '@/components/MultiTimeframeChart';
 import { useSymbolMetaStore } from '@/stores/useSymbolMetaStore';
 import { useCandleStore } from '@/stores/useCandleStore';
-import { getStandardTimeWindow } from '@/lib/time-utils';
+import { getCandleTimeWindow } from '@/lib/time-utils';
 import type { TimeInterval } from '@/types';
 
 interface MultiChartViewProps {
   coin: string;
 }
 
-export default function MultiChartView({ coin }: MultiChartViewProps) {
+export default function MultiChartView({ coin: symbol }: MultiChartViewProps) {
+  const coin = symbol.toUpperCase();
+  const service = useCandleStore(state => state.service);
   const getDecimals = useSymbolMetaStore((state) => state.getDecimals);
   const decimals = useMemo(() => getDecimals(coin), [getDecimals, coin]);
 
   const fetchCandles = useCandleStore((state) => state.fetchCandles);
   const subscribeToCandles = useCandleStore((state) => state.subscribeToCandles);
   const unsubscribeFromCandles = useCandleStore((state) => state.unsubscribeFromCandles);
-  const candles1m = useCandleStore((state) => state.candles[`${coin}-1m`] || []);
+  const candles1m = useCandleStore((state) => state.candles[`${coin}-1m`]) ?? [];
 
   useEffect(() => {
-    const { startTime, endTime } = getStandardTimeWindow();
+    if (!service) return;
     const intervals: TimeInterval[] = ['1m', '5m', '15m', '1h'];
 
     intervals.forEach((interval) => {
+      const { startTime, endTime } = getCandleTimeWindow(interval);
       fetchCandles(coin, interval, startTime, endTime);
       subscribeToCandles(coin, interval);
     });
@@ -34,7 +37,7 @@ export default function MultiChartView({ coin }: MultiChartViewProps) {
         unsubscribeFromCandles(coin, interval);
       });
     };
-  }, [coin, fetchCandles, subscribeToCandles, unsubscribeFromCandles]);
+  }, [service, coin, fetchCandles, subscribeToCandles, unsubscribeFromCandles]);
 
   const currentPrice = candles1m.length > 0 ? candles1m[candles1m.length - 1].close : 0;
 

@@ -38,6 +38,7 @@ export interface OrderParams {
   price: string;
   size: string;
   reduceOnly?: boolean;
+  tif?: 'Gtc' | 'Ioc' | 'Alo';
 }
 
 export interface StopLossParams {
@@ -110,10 +111,11 @@ export interface IHyperliquidService {
   subscribeToCandles(params: CandleParams, callback: (data: TransformedCandle) => void): Promise<() => void>;
   subscribeToTrades(params: TradesParams, callback: (data: WsTrade[]) => void): Promise<() => void>;
 
-  placeMarketBuy(coin: string, size: string, price: string, metadata: SymbolMetadata): Promise<OrderResponse>;
-  placeMarketSell(coin: string, size: string, price: string, metadata: SymbolMetadata): Promise<OrderResponse>;
+  placeMarketBuy(coin: string, size: string, price: string, metadata: SymbolMetadata, reduceOnly?: boolean): Promise<OrderResponse>;
+  placeMarketSell(coin: string, size: string, price: string, metadata: SymbolMetadata, reduceOnly?: boolean): Promise<OrderResponse>;
   placeLimitOrder(params: OrderParams, metadata: SymbolMetadata): Promise<OrderResponse>;
   placeBatchLimitOrders(orders: OrderParams[], metadata: SymbolMetadata): Promise<OrderResponse>;
+  modifyStopLoss(oid: number, params: StopLossParams, metadata: SymbolMetadata): Promise<OrderResponse>;
   placeStopLoss(params: StopLossParams, metadata: SymbolMetadata): Promise<OrderResponse>;
   placeTakeProfit(params: TakeProfitParams, metadata: SymbolMetadata): Promise<OrderResponse>;
   placeTriggerMarketOrder(params: TriggerMarketOrderParams, metadata: SymbolMetadata): Promise<OrderResponse>;

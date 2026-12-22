@@ -1,23 +1,16 @@
 import type { Order } from '@/models/Order';
 import type { Position } from '@/models/Position';
 
-export const isEntryOrder = (order: Order): boolean =>
-  order.orderType === 'limit' || order.orderType === 'trigger';
-
 export const isExitOrder = (order: Order): boolean =>
-  order.orderType === 'stop' || order.orderType === 'tp';
+  order.reduceOnly ?? (order.orderType === 'stop' || order.orderType === 'tp');
 
-export const isTpFor = (order: Order, position: Position): boolean => {
-  if (position.side === 'long') {
-    return order.side === 'sell' && order.price > position.entryPrice;
-  }
-  return order.side === 'buy' && order.price < position.entryPrice;
-};
+export const isEntryOrder = (order: Order): boolean => !isExitOrder(order);
 
-export const isSlFor = (order: Order, position: Position): boolean => {
-  if (position.side === 'long') {
-    return order.side === 'sell' && order.price < position.entryPrice;
-  }
-  return order.side === 'buy' && order.price > position.entryPrice;
-};
+const closesPosition = (order: Order, position: Position) =>
+  isExitOrder(order) && order.side === (position.side === 'long' ? 'sell' : 'buy');
 
+export const isTpFor = (order: Order, position: Position): boolean =>
+  order.orderType === 'tp' && closesPosition(order, position);
+
+export const isSlFor = (order: Order, position: Position): boolean =>
+  order.orderType === 'stop' && closesPosition(order, position);

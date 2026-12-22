@@ -173,6 +173,7 @@ export const useScannerStore = create<ScannerStore>((set, get) => ({
         newResults.push(...cupResults);
       }
 
+      if (get().scannerService !== scannerService) return;
       const newSymbols = new Set(newResults.map((r: ScanResult) => r.symbol));
 
       if (newResults.length > 0) {
@@ -205,6 +206,7 @@ export const useScannerStore = create<ScannerStore>((set, get) => ({
         },
       });
     } catch (error) {
+      if (get().scannerService !== scannerService) return;
       console.error('Scanner error:', error);
       set({
         status: {
