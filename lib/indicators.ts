@@ -1,6 +1,5 @@
 import type { CandleData as FullCandleData, Trade as ExchangeTrade } from '@/types';
 import type { OrderbookLevel } from '@/lib/websocket/exchange-websocket.interface';
-import { createMemoizedFunction } from './memoization';
 
 export interface ForecastBiasInputs {
   obImb: number;
@@ -2081,41 +2080,25 @@ export function calculatePivotLines(candles: FullCandleData[]): Trendlines {
   return { supportLine, resistanceLine };
 }
 
-export const calculateEMAMemoized = createMemoizedFunction(
-  calculateEMA,
-  (data: number[], period: number) => {
-    if (!data || data.length === 0) return 'empty';
-    const first = data[0];
-    const last = data[data.length - 1];
-    return `ema-${data.length}-${first}-${last}-${period}`;
-  },
-  100,
-  60000
-);
+// Store and chart series are immutable snapshots. Key by the entire
+// snapshot identity, including high/low changes with an unchanged close.
+function memoizeSeries<T, A extends number[], R>(calculate: (series: T[], ...args: A) => R) {
+  const cache = new WeakMap<T[], Map<string, R>>();
+  return (series: T[], ...args: A): R => {
+    let results = cache.get(series);
+    if (!results) {
+      results = new Map();
+      cache.set(series, results);
+    }
+    const key = args.join(',');
+    if (!results.has(key)) results.set(key, calculate(series, ...args));
+    return results.get(key)!;
+  };
+}
 
-export const calculateMACDMemoized = createMemoizedFunction(
-  calculateMACD,
-  (data: number[], fastPeriod: number, slowPeriod: number, signalPeriod: number) => {
-    if (!data || data.length === 0) return 'empty';
-    const first = data[0];
-    const last = data[data.length - 1];
-    return `macd-${data.length}-${first}-${last}-${fastPeriod}-${slowPeriod}-${signalPeriod}`;
-  },
-  100,
-  60000
-);
-
-export const calculateStochasticMemoized = createMemoizedFunction(
-  calculateStochastic,
-  (candles: CandleData[], period: number = 14, smoothK: number = 3, smoothD: number = 3) => {
-    if (!candles || candles.length === 0) return 'empty';
-    const first = candles[0];
-    const last = candles[candles.length - 1];
-    return `stoch-${candles.length}-${first.close}-${last.close}-${period}-${smoothK}-${smoothD}`;
-  },
-  100,
-  60000
-);
+export const calculateEMAMemoized = memoizeSeries(calculateEMA);
+export const calculateMACDMemoized = memoizeSeries(calculateMACD);
+export const calculateStochasticMemoized = memoizeSeries(calculateStochastic);
 
 interface StochasticPivotPoint {
   time: number;

@@ -36,17 +36,18 @@ import type {
   MetaAndAssetCtxs,
   BulkCancelResult
 } from './types';
-import { metadataCache, type SymbolMetadata } from './metadata-cache.service';
+import { MetadataCache, metadataCache, type SymbolMetadata } from './metadata-cache.service';
 import { accountCache } from './account-cache.service';
 
 export class HyperliquidService implements IHyperliquidService {
   public publicClient: PublicClient;
   private walletClient: WalletClient | null = null;
   private eventClient: EventClient | null = null;
-  private isTestnet: boolean;
+  readonly isTestnet: boolean;
   private wsTransport: WebSocketTransport | null = null;
   private userAddress: string | null = null;
-  private leverageCache: Map<string, number> = new Map();
+  private leverageCache = new Map<string, { leverage: number; isCross: boolean }>();
+  private readonly metadata = new MetadataCache();
 
   constructor(privateKey: string | null, walletAddress: string, isTestnet: boolean = false) {
     this.isTestnet = isTestnet;
@@ -138,7 +139,7 @@ export class HyperliquidService implements IHyperliquidService {
     return () => subscription.unsubscribe();
   }
 
-  async placeMarketBuy(coin: string, size: string, price: string, metadata: SymbolMetadata): Promise<OrderResponse> {
+  async placeMarketBuy(coin: string, size: string, price: string, metadata: SymbolMetadata, reduceOnly = false): Promise<OrderResponse> {
     this.ensureWalletClient();
     if (!price || !metadata) {
       throw new Error('Price and metadata are required parameters');
@@ -152,14 +153,14 @@ export class HyperliquidService implements IHyperliquidService {
         b: true,
         p: price,
         s: formattedSize,
-        r: false,
+        r: reduceOnly,
         t: { limit: { tif: 'Ioc' } }
       }],
       grouping: 'na'
     });
   }
 
-  async placeMarketSell(coin: string, size: string, price: string, metadata: SymbolMetadata): Promise<OrderResponse> {
+  async placeMarketSell(coin: string, size: string, price: string, metadata: SymbolMetadata, reduceOnly = false): Promise<OrderResponse> {
     this.ensureWalletClient();
     if (!price || !metadata) {
       throw new Error('Price and metadata are required parameters');
@@ -173,7 +174,7 @@ export class HyperliquidService implements IHyperliquidService {
         b: false,
         p: price,
         s: formattedSize,
-        r: false,
+        r: reduceOnly,
         t: { limit: { tif: 'Ioc' } }
       }],
       grouping: 'na'
@@ -193,7 +194,7 @@ export class HyperliquidService implements IHyperliquidService {
         p: params.price,
         s: params.size,
         r: params.reduceOnly || false,
-        t: { limit: { tif: 'Gtc' } }
+        t: { limit: { tif: params.tif ?? 'Gtc' } }
       }],
       grouping: 'na'
     });
@@ -222,6 +223,20 @@ export class HyperliquidService implements IHyperliquidService {
     return await this.walletClient!.order({
       orders: formattedOrders,
       grouping: 'na'
+    });
+  }
+
+  async modifyStopLoss(oid: number, params: StopLossParams, metadata: SymbolMetadata): Promise<OrderResponse> {
+    this.ensureWalletClient();
+    const { triggerPrice, size, isBuy } = params;
+    return this.walletClient!.batchModify({
+      modifies: [{
+        oid,
+        order: {
+          a: metadata.coinIndex, b: isBuy, p: triggerPrice, s: size, r: true,
+          t: { trigger: { triggerPx: triggerPrice, isMarket: true, tpsl: 'sl' } },
+        },
+      }],
     });
   }
 
@@ -328,14 +343,18 @@ export class HyperliquidService implements IHyperliquidService {
     t: { limit: { tif: 'Gtc' | 'Ioc' } } | { trigger: { triggerPx: string; isMarket: boolean; tpsl: 'tp' | 'sl' } };
   }>): Promise<OrderResponse> {
     this.ensureWalletClient();
-    return await this.walletClient!.order({
-      orders,
-      grouping: 'na'
-    });
+    try {
+      return await this.walletClient!.order({ orders, grouping: 'na' });
+    } catch (error) {
+      // A mixed batch can have successful orders alongside a rejected leg.
+      if (error instanceof ApiRequestError && error.response?.status === 'ok' &&
+          error.response.response.type === 'order') return error.response as OrderResponse;
+      throw error;
+    }
   }
 
   async getMetadataCache(coin: string) {
-    return await metadataCache.getMetadata(coin, this);
+    return await this.metadata.getMetadata(coin, this);
   }
 
   formatPriceCached(price: number, metadata: SymbolMetadata): string {
@@ -359,7 +378,7 @@ export class HyperliquidService implements IHyperliquidService {
   }
 
   invalidateAccountCache(): void {
-    accountCache.invalidate();
+    accountCache.invalidate(this);
   }
 
   async getCoinIndex(coin: string): Promise<number> {
@@ -555,20 +574,14 @@ export class HyperliquidService implements IHyperliquidService {
     }
     // Skip the signed updateLeverage HTTP call when the value is already set.
     // Saves ~80-200ms per order and halves request volume on rapid clicking.
-    if (this.leverageCache.get(coin) === leverage) {
-      return null;
-    }
-    try {
-      const result = await this.walletClient!.updateLeverage({
-        asset: metadata.coinIndex,
-        isCross,
-        leverage
-      });
-      this.leverageCache.set(coin, leverage);
-      return result;
-    } catch {
-      return null;
-    }
+    const cached = this.leverageCache.get(coin);
+    if (cached?.leverage === leverage && cached.isCross === isCross) return null;
+    this.leverageCache.delete(coin);
+    const result = await this.walletClient!.updateLeverage({
+      asset: metadata.coinIndex, isCross, leverage,
+    });
+    this.leverageCache.set(coin, { leverage, isCross });
+    return result;
   }
 
   // Seed the leverage cache from a positions snapshot so we skip the very first
@@ -576,7 +589,9 @@ export class HyperliquidService implements IHyperliquidService {
   seedLeverageFromPositions(positions: AssetPosition[]): void {
     for (const p of positions) {
       const lev = p.position.leverage?.value || 0;
-      if (lev > 0) this.leverageCache.set(p.position.coin, lev);
+      if (lev > 0) this.leverageCache.set(p.position.coin, {
+        leverage: lev, isCross: p.position.leverage.type === 'cross',
+      });
     }
   }
 

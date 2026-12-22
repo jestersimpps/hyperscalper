@@ -1872,7 +1872,7 @@ export default function SettingsPanel() {
                 <div className="space-y-4">
                   <div>
                     <label className="text-primary-muted font-mono block mb-2 text-xs flex items-center justify-between">
-                      <span>CLOUD ORDERS</span>
+                      <span>CLOUD TOTAL (5 ENTRIES)</span>
                       <span className="text-accent-blue">{settings.orders.cloudPercentage}%</span>
                     </label>
                     <input

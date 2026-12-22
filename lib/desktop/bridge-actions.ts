@@ -45,6 +45,7 @@ export async function placeOrder(
 
   try {
     const metadata = await service.getMetadataCache(params.symbol);
+    if (service !== useTradingStore.getState().service) return bridgeError('NOT_AUTHENTICATED', 'Account changed');
     const refPrice = resolveReferencePrice(params);
     if (refPrice === null) return bridgeError('INVALID_ARGS', 'no reference price available');
 
@@ -62,8 +63,8 @@ export async function placeOrder(
       const formattedPrice = service.formatPriceCached(refPrice, metadata);
       const isBuy = params.side === 'buy';
       const response = isBuy
-        ? await service.placeMarketBuy(params.symbol, formattedSize, formattedPrice, metadata)
-        : await service.placeMarketSell(params.symbol, formattedSize, formattedPrice, metadata);
+        ? await service.placeMarketBuy(params.symbol, formattedSize, formattedPrice, metadata, params.reduceOnly)
+        : await service.placeMarketSell(params.symbol, formattedSize, formattedPrice, metadata, params.reduceOnly);
       return { ok: true, oid: extractOid(response) };
     }
 
@@ -79,6 +80,7 @@ export async function placeOrder(
           price: formattedPrice,
           size: formattedSize,
           reduceOnly: params.reduceOnly ?? false,
+          tif: params.tif,
         },
         metadata
       );
@@ -102,6 +104,7 @@ export async function cancelOrder(
 
   try {
     const metadata = await service.getMetadataCache(params.symbol);
+    if (service !== useTradingStore.getState().service) return bridgeError('NOT_AUTHENTICATED', 'Account changed');
     await service.cancelOrder(params.symbol, parseInt(params.oid, 10), metadata);
     return { ok: true };
   } catch (err) {
@@ -114,6 +117,9 @@ function validatePlaceOrder(params: BridgePlaceOrderParams): string | null {
   if (params.side !== 'buy' && params.side !== 'sell') return 'side must be buy or sell';
   if (!Number.isFinite(params.size) || params.size <= 0) return 'size must be positive number';
   if (params.type !== 'market' && params.type !== 'limit') return 'type must be market or limit';
+  if (params.tif && !['Gtc', 'Ioc', 'Alo'].includes(params.tif)) return 'invalid time in force';
+  if (params.type === 'market' && params.tif && params.tif !== 'Ioc') return 'market orders require IOC';
+  if (params.type === 'limit' && (!Number.isFinite(params.price) || params.price! <= 0)) return 'positive limit price required';
   return null;
 }
 

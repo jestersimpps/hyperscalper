@@ -5,33 +5,12 @@ import { usePositionStore } from './usePositionStore';
 import { useSettingsStore } from './useSettingsStore';
 import { useSidebarPricesStore } from './useSidebarPricesStore';
 import { isEntryOrder, isExitOrder, isTpFor, isSlFor } from '@/lib/utils/order-classification';
-import type { BulkCancelResult } from '@/lib/services/types';
+import { preview, cancelSelected } from '@/lib/services/order-lifecycle';
+import { useGlobalPollingStore } from './useGlobalPollingStore';
+import { mapHyperliquidOrder } from '@/lib/utils/order-mapper';
+import type { OrderResponse } from '@nktkas/hyperliquid';
 import type { Order } from '@/models/Order';
 import toast from 'react-hot-toast';
-
-const reconcileBulkCancel = (
-  symbol: string,
-  result: BulkCancelResult,
-  removedSnapshot: Order[]
-): { failedCount: number } => {
-  const orderStore = useOrderStore.getState();
-  const snapshotByOid = new Map(removedSnapshot.map(o => [o.oid, o]));
-  const failed: Order[] = [];
-
-  result.attemptedOids.forEach((oid, index) => {
-    const status = result.response.response.data.statuses[index];
-    if (typeof status === 'object' && status !== null && 'error' in status) {
-      const original = snapshotByOid.get(oid);
-      if (original) failed.push(original);
-    }
-  });
-
-  if (failed.length > 0) {
-    orderStore.restoreOrders(symbol, failed);
-  }
-
-  return { failedCount: failed.length };
-};
 
 const ORDER_COUNT = 5;
 const TAKE_PROFIT_PERCENT = 2;
@@ -58,41 +37,133 @@ const getLiveMid = async (service: HyperliquidService, symbol: string): Promise<
   return mid;
 };
 
-// Reconcile a single-order Hyperliquid response against an optimistic order.
-// Returns true when the order was confirmed, false when it was rolled back
-// (rejected by HL, missing OID, or malformed envelope).
-const reconcileSingleOrder = (
-  symbol: string,
-  tempId: string,
-  response: unknown,
-  successMessage: string,
-  failurePrefix: string,
-): boolean => {
-  const orderStore = useOrderStore.getState();
-  const resp = response as { status?: string; response?: { data?: { statuses?: Array<{ resting?: { oid?: number | string }; error?: unknown }> } } } | null | undefined;
-  const status = resp?.status === 'ok'
-    ? resp?.response?.data?.statuses?.[0]
-    : null;
+function assertCurrent(service: HyperliquidService) {
+  if (useTradingStore.getState().service !== service) throw new Error('Account changed');
+}
 
-  if (status && typeof status === 'object' && 'resting' in status && status.resting?.oid) {
-    orderStore.confirmOptimisticOrder(symbol, tempId, String(status.resting.oid));
-    toast.success(successMessage);
-    return true;
+function refreshAccount(service: HyperliquidService) {
+  service.invalidateAccountCache();
+  const poll = useGlobalPollingStore.getState();
+  if (poll.service === service) void poll.fetchFastData(true);
+}
+
+type Preview = ReturnType<typeof preview>;
+function reconcileSingleOrder(service: HyperliquidService, row: Preview, response: OrderResponse, success: string) {
+  try {
+    const result = row.settle(response?.response?.data?.statuses?.[0]);
+    if (result === 'filled') refreshAccount(service);
+    toast.success(result === 'filled' ? 'Order filled' : success);
+  } catch (error) {
+    toast.error(`Order rejected — ${message(error)}`);
   }
+}
 
-  orderStore.rollbackOptimisticOrder(symbol, tempId);
-  const reason = status && typeof status === 'object' && 'error' in status
-    ? String(status.error)
-    : 'no OID returned';
-  toast.error(`${failurePrefix}: ${reason}`);
-  return false;
-};
+const message = (error: unknown) => error instanceof Error ? error.message : String(error);
 
-interface CloudOrderParams {
-  symbol: string;
-  currentPrice: number;
-  priceInterval: number;
-  percentage: number;
+async function placeGroup(service: HyperliquidService, params: MarketOrderParams, buy: boolean, cloud: boolean) {
+  const { symbol, currentPrice, priceInterval, percentage } = params;
+  const sign = buy ? 1 : -1;
+  const side = buy ? 'buy' : 'sell';
+  const exitSide = buy ? 'sell' : 'buy';
+  const stop = currentPrice - sign * 8 * priceInterval;
+  const target = currentPrice * (1 + sign * TAKE_PROFIT_PERCENT / 100);
+  const levels = cloud ? Array.from({ length: ORDER_COUNT }, (_, i) =>
+    currentPrice - sign * 2 * priceInterval * (i + 1) / ORDER_COUNT) : [];
+  const entries = levels.map(price => preview(symbol, side, 'limit', price));
+  const sl = preview(symbol, exitSide, 'stop', stop);
+  const tp = preview(symbol, exitSide, 'tp', target);
+  const rows = [...entries, sl, tp];
+  try {
+    const [balance, meta] = await Promise.all([
+      service.getAccountBalanceCached(), service.getMetadataCache(symbol),
+    ]);
+    const budget = Number(balance.accountValue) * percentage / 100;
+    const format = (price: number) => service.formatPriceCached(price, meta);
+    const stopPrice = format(stop);
+    const targetPrice = format(target);
+    if (!(Number(stopPrice) > 0 && Number(targetPrice) > 0 && currentPrice > 0 && priceInterval > 0)) {
+      throw new Error('Invalid entry or exit price');
+    }
+    if (!Number.isFinite(budget) || budget < MIN_NOTIONAL * (cloud ? ORDER_COUNT : 1)) {
+      throw new Error(cloud ? 'Cloud requires at least $50 for five entries' : 'Order below $10 minimum');
+    }
+
+    const leverage = useSettingsStore.getState().settings.orders.leverage;
+    if (cloud) {
+      const scale = 10 ** meta.sizeDecimals;
+      const orders = levels.map((level, i) => {
+        const p = format(level);
+        const price = Number(p);
+        const lots = Math.floor(budget * scale / (ORDER_COUNT * price));
+        const size = Math.max(lots, Math.ceil(MIN_NOTIONAL * scale / price)) / scale;
+        const s = service.formatSizeCached(size, meta);
+        entries[i].update({ price, size: Number(s) });
+        return { a: meta.coinIndex, b: buy, p, s, r: false, t: { limit: { tif: 'Gtc' as const } } };
+      });
+      const total = orders.reduce((sum, o) => sum + Number(o.p) * Number(o.s), 0);
+      if (!Number.isFinite(total) || total > budget + 1e-8) {
+        throw new Error('Cloud budget too small for five minimum orders after rounding');
+      }
+      const size = orders.reduce((sum, o) => sum + Number(o.s), 0);
+      const exit = (p: string, tpsl: 'sl' | 'tp') => ({
+        a: meta.coinIndex, b: !buy, p, s: service.formatSizeCached(size, meta), r: true,
+        t: { trigger: { triggerPx: p, isMarket: true, tpsl } },
+      });
+      sl.update({ price: Number(stopPrice), size });
+      tp.update({ price: Number(targetPrice), size });
+      assertCurrent(service);
+      await service.setLeverage(symbol, leverage, meta);
+      assertCurrent(service);
+      const response = await service.placeBatchMixedOrders([...orders, exit(stopPrice, 'sl'), exit(targetPrice, 'tp')]);
+      const errors: string[] = [];
+      rows.forEach((row, index) => {
+        try {
+          row.settle(response?.response?.data?.statuses?.[index]);
+        } catch (error) {
+          const label = row === sl ? 'Stop loss' : row === tp ? 'Take profit' : `Entry ${index + 1}`;
+          errors.push(`${label} — ${message(error)}`);
+        }
+      });
+      refreshAccount(service);
+      if (errors.length) throw new Error(`Check live cloud orders. ${errors.join('. ')}`);
+      toast.success(buy ? 'Buy cloud placed' : 'Sell cloud placed');
+      return;
+    }
+
+    const { size, wasBumped } = service.ensureMinNotional(budget / currentPrice, currentPrice, meta, MIN_NOTIONAL);
+    const price = format(currentPrice * (1 + sign * 0.005));
+    assertCurrent(service);
+    await service.setLeverage(symbol, leverage, meta);
+    assertCurrent(service);
+    const entry = buy
+      ? await service.placeMarketBuy(symbol, size, price, meta)
+      : await service.placeMarketSell(symbol, size, price, meta);
+    const status = entry?.response?.data?.statuses?.[0];
+    if (!status || !('filled' in status) || !(Number(status.filled.totalSz) > 0)) {
+      refreshAccount(service);
+      throw new Error(status && 'error' in status ? status.error : 'Market fill unconfirmed. Check positions.');
+    }
+    const filled = status.filled.totalSz;
+    const paramsForExit = { coin: symbol, size: filled, isBuy: !buy };
+    sl.update({ price: Number(stopPrice), size: Number(filled) });
+    tp.update({ price: Number(targetPrice), size: Number(filled) });
+    // The entry is live. Submit both protections on the original service,
+    // including when the UI switched accounts while the entry was in flight.
+    const results = await Promise.allSettled([
+      service.placeStopLoss({ ...paramsForExit, triggerPrice: stopPrice }, meta)
+        .then(r => sl.settle(r.response.data.statuses[0])),
+      service.placeTakeProfit({ ...paramsForExit, triggerPrice: targetPrice }, meta)
+        .then(r => tp.settle(r.response.data.statuses[0])),
+    ]);
+    refreshAccount(service);
+    const failures = results.flatMap((r, i) => r.status === 'rejected'
+      ? [`${i ? 'Take profit' : 'Stop loss'} unconfirmed — ${message(r.reason)}`] : []);
+    const summary = `${symbol} ${buy ? 'long' : 'short'} filled ${filled} of ${size}`;
+    if (failures.length) throw new Error(`${summary}. ${failures.join('. ')}`);
+    toast.success(summary + (wasBumped ? ' (minimum size applied)' : ''));
+  } finally {
+    rows.forEach(row => row.rollback());
+  }
 }
 
 interface MarketOrderParams {
@@ -135,8 +206,8 @@ interface TradingStore {
   errors: Record<string, string | null>;
 
   setService: (service: HyperliquidService) => void;
-  buyCloud: (params: CloudOrderParams) => Promise<void>;
-  sellCloud: (params: CloudOrderParams) => Promise<void>;
+  buyCloud: (params: MarketOrderParams) => Promise<void>;
+  sellCloud: (params: MarketOrderParams) => Promise<void>;
   smLong: (params: MarketOrderParams) => Promise<void>;
   smShort: (params: MarketOrderParams) => Promise<void>;
   bigLong: (params: MarketOrderParams) => Promise<void>;
@@ -153,1682 +224,195 @@ interface TradingStore {
   cancelOrder: (coin: string, oid: string) => Promise<void>;
 }
 
+async function execute(key: string, action: (service: HyperliquidService) => Promise<void>) {
+  const { service } = useTradingStore.getState();
+  if (!service) throw new Error('Service not initialized');
+  const set = useTradingStore.setState;
+  set(state => ({
+    isExecuting: { ...state.isExecuting, [key]: true },
+    errors: { ...state.errors, [key]: null },
+  }));
+  try {
+    await action(service);
+  } catch (error) {
+    toast.error(message(error));
+    if (useTradingStore.getState().service === service) {
+      set(state => ({ errors: { ...state.errors, [key]: message(error) } }));
+    }
+    throw error;
+  } finally {
+    if (useTradingStore.getState().service === service) {
+      set(state => ({ isExecuting: { ...state.isExecuting, [key]: false } }));
+    }
+  }
+}
+
+function cancel(symbol: string, key: string, select: (order: Order) => boolean, single = false) {
+  return execute(`${key}_${symbol}`, async service => {
+    const targets = useOrderStore.getState().getAllOrders(symbol).filter(select);
+    if (!targets.length) {
+      toast.error('No matching orders');
+      return;
+    }
+    try {
+      await cancelSelected(service, symbol, targets, single);
+      toast.success(single ? 'Order cancelled' : `${targets.length} order(s) cancelled`);
+    } catch (error) {
+      refreshAccount(service);
+      throw error;
+    }
+  });
+}
+
 export const useTradingStore = create<TradingStore>((set, get) => ({
   service: null,
   isExecuting: {},
   errors: {},
 
-  setService: (service: HyperliquidService) => {
-    set({ service });
-  },
-
-  buyCloud: async (params: CloudOrderParams) => {
-    const { service } = get();
-    if (!service) throw new Error('Service not initialized');
-
-    const { symbol, currentPrice, priceInterval, percentage } = params;
-    const orderStore = useOrderStore.getState();
-
-    set((state) => ({
-      isExecuting: { ...state.isExecuting, [`buyCloud_${symbol}`]: true },
-      errors: { ...state.errors, [`buyCloud_${symbol}`]: null },
-    }));
-
-    const batchTempId = `batch_${Date.now()}`;
-    const optimisticOrders: Partial<Order>[] = [];
-
-    const priceLevels: number[] = [];
-    for (let i = 1; i <= ORDER_COUNT; i++) {
-      const level = currentPrice - (2 * priceInterval * i / ORDER_COUNT);
-      priceLevels.push(level);
-    }
-
-    const previewOrders: Partial<Order>[] = priceLevels.map((level, i) => ({
-      oid: `${batchTempId}_limit_${i}`,
-      coin: symbol,
-      side: 'buy',
-      price: level,
-      size: 0,
-      orderType: 'limit',
-      timestamp: Date.now(),
-      isOptimistic: true,
-      tempId: `${batchTempId}_limit_${i}`,
-    }));
-    previewOrders.push({
-      oid: `${batchTempId}_sl`,
-      coin: symbol,
-      side: 'sell',
-      price: currentPrice - (8 * priceInterval),
-      size: 0,
-      orderType: 'stop',
-      timestamp: Date.now(),
-      isOptimistic: true,
-      tempId: `${batchTempId}_sl`,
-    });
-    previewOrders.push({
-      oid: `${batchTempId}_tp`,
-      coin: symbol,
-      side: 'sell',
-      price: currentPrice * (1 + TAKE_PROFIT_PERCENT / 100),
-      size: 0,
-      orderType: 'tp',
-      timestamp: Date.now(),
-      isOptimistic: true,
-      tempId: `${batchTempId}_tp`,
-    });
-    orderStore.addOptimisticOrders(symbol, previewOrders);
-
-    try {
-      const [accountBalance, metadata] = await Promise.all([
-        service.getAccountBalanceCached(),
-        service.getMetadataCache(symbol)
-      ]);
-
-      const leverage = useSettingsStore.getState().settings.orders.leverage;
-      await service.setLeverage(symbol, leverage, metadata);
-
-      const accountValue = parseFloat(accountBalance.accountValue);
-      const cloudSize = (accountValue * percentage) / 100;
-
-      // Check if total cloud size can support ORDER_COUNT orders at $10 minimum each
-      if (cloudSize < MIN_NOTIONAL) {
-        throw new Error(`Order value ($${cloudSize.toFixed(2)}) is below minimum $${MIN_NOTIONAL}. Increase position size % or account balance.`);
-      }
-
-      const batchOrders = [];
-      let totalCoinSize = 0;
-      let anyBumped = false;
-
-      priceLevels.forEach((level, i) => {
-        const formattedPrice = service.formatPriceCached(level, metadata);
-        const coinSize = cloudSize / level;
-        const { size: formattedSize, wasBumped } = service.ensureMinNotional(coinSize, level, metadata, MIN_NOTIONAL);
-        if (wasBumped) anyBumped = true;
-
-        totalCoinSize += parseFloat(formattedSize);
-
-        const tempId = `${batchTempId}_limit_${i}`;
-        optimisticOrders.push({
-          oid: tempId,
-          coin: symbol,
-          side: 'buy',
-          price: parseFloat(formattedPrice),
-          size: parseFloat(formattedSize),
-          orderType: 'limit',
-          timestamp: Date.now(),
-          isOptimistic: true,
-          tempId,
-        });
-        orderStore.updateOptimisticOrder(symbol, tempId, {
-          price: parseFloat(formattedPrice),
-          size: parseFloat(formattedSize),
-        });
-
-        batchOrders.push({
-          a: metadata.coinIndex,
-          b: true,
-          p: formattedPrice,
-          s: formattedSize,
-          r: false,
-          t: { limit: { tif: 'Gtc' as const } }
-        });
-      });
-
-      const formattedTotalSize = service.formatSizeCached(totalCoinSize, metadata);
-      const stopLossPrice = currentPrice - (8 * priceInterval);
-      const formattedStopLoss = service.formatPriceCached(stopLossPrice, metadata);
-      const slTempId = `${batchTempId}_sl`;
-      optimisticOrders.push({
-        oid: slTempId,
-        coin: symbol,
-        side: 'sell',
-        price: parseFloat(formattedStopLoss),
-        size: totalCoinSize,
-        orderType: 'stop',
-        timestamp: Date.now(),
-        isOptimistic: true,
-        tempId: slTempId,
-      });
-      orderStore.updateOptimisticOrder(symbol, slTempId, {
-        price: parseFloat(formattedStopLoss),
-        size: totalCoinSize,
-      });
-
-      batchOrders.push({
-        a: metadata.coinIndex,
-        b: false,
-        p: formattedStopLoss,
-        s: formattedTotalSize,
-        r: true,
-        t: { trigger: { triggerPx: formattedStopLoss, isMarket: true, tpsl: 'sl' as const } }
-      });
-
-      const takeProfitPrice = currentPrice * (1 + TAKE_PROFIT_PERCENT / 100);
-      const formattedTakeProfit = service.formatPriceCached(takeProfitPrice, metadata);
-      const tpTempId = `${batchTempId}_tp`;
-      optimisticOrders.push({
-        oid: tpTempId,
-        coin: symbol,
-        side: 'sell',
-        price: parseFloat(formattedTakeProfit),
-        size: totalCoinSize,
-        orderType: 'tp',
-        timestamp: Date.now(),
-        isOptimistic: true,
-        tempId: tpTempId,
-      });
-      orderStore.updateOptimisticOrder(symbol, tpTempId, {
-        price: parseFloat(formattedTakeProfit),
-        size: totalCoinSize,
-      });
-
-      batchOrders.push({
-        a: metadata.coinIndex,
-        b: false,
-        p: formattedTakeProfit,
-        s: formattedTotalSize,
-        r: true,
-        t: { trigger: { triggerPx: formattedTakeProfit, isMarket: true, tpsl: 'tp' as const } }
-      });
-
-      const response = await service.placeBatchMixedOrders(batchOrders);
-
-      if (response?.status === 'ok' && response.response?.data?.statuses) {
-        response.response.data.statuses.forEach((status, index) => {
-          if ('resting' in status && status.resting?.oid !== undefined) {
-            const tempId = optimisticOrders[index].tempId;
-            if (tempId) orderStore.confirmOptimisticOrder(symbol, tempId, String(status.resting.oid));
-          }
-        });
-      }
-
-      service.invalidateAccountCache();
-
-      if (anyBumped) {
-        toast.success('Buy cloud placed (some orders bumped to meet $10 minimum)');
-      } else {
-        toast.success('Buy cloud placed');
-      }
-    } catch (error) {
-      previewOrders.forEach(order => {
-        if (order.tempId) orderStore.rollbackOptimisticOrder(symbol, order.tempId);
-      });
-      const errorMessage = error instanceof Error ? error.message : 'Unknown error';
-      toast.error(`Buy cloud failed: ${errorMessage}`);
-      set((state) => ({
-        errors: { ...state.errors, [`buyCloud_${symbol}`]: errorMessage },
-      }));
-      throw error;
-    } finally {
-      set((state) => ({
-        isExecuting: { ...state.isExecuting, [`buyCloud_${symbol}`]: false },
-      }));
-    }
-  },
-
-  sellCloud: async (params: CloudOrderParams) => {
-    const { service } = get();
-    if (!service) throw new Error('Service not initialized');
-
-    const { symbol, currentPrice, priceInterval, percentage } = params;
-    const orderStore = useOrderStore.getState();
-
-    set((state) => ({
-      isExecuting: { ...state.isExecuting, [`sellCloud_${symbol}`]: true },
-      errors: { ...state.errors, [`sellCloud_${symbol}`]: null },
-    }));
-
-    const batchTempId = `batch_${Date.now()}`;
-    const optimisticOrders: Partial<Order>[] = [];
-
-    const priceLevels: number[] = [];
-    for (let i = 1; i <= ORDER_COUNT; i++) {
-      const level = currentPrice + (2 * priceInterval * i / ORDER_COUNT);
-      priceLevels.push(level);
-    }
-
-    const previewOrders: Partial<Order>[] = priceLevels.map((level, i) => ({
-      oid: `${batchTempId}_limit_${i}`,
-      coin: symbol,
-      side: 'sell',
-      price: level,
-      size: 0,
-      orderType: 'limit',
-      timestamp: Date.now(),
-      isOptimistic: true,
-      tempId: `${batchTempId}_limit_${i}`,
-    }));
-    previewOrders.push({
-      oid: `${batchTempId}_sl`,
-      coin: symbol,
-      side: 'buy',
-      price: currentPrice + (8 * priceInterval),
-      size: 0,
-      orderType: 'stop',
-      timestamp: Date.now(),
-      isOptimistic: true,
-      tempId: `${batchTempId}_sl`,
-    });
-    previewOrders.push({
-      oid: `${batchTempId}_tp`,
-      coin: symbol,
-      side: 'buy',
-      price: currentPrice * (1 - TAKE_PROFIT_PERCENT / 100),
-      size: 0,
-      orderType: 'tp',
-      timestamp: Date.now(),
-      isOptimistic: true,
-      tempId: `${batchTempId}_tp`,
-    });
-    orderStore.addOptimisticOrders(symbol, previewOrders);
-
-    try {
-      const [accountBalance, metadata] = await Promise.all([
-        service.getAccountBalanceCached(),
-        service.getMetadataCache(symbol)
-      ]);
-
-      const leverage = useSettingsStore.getState().settings.orders.leverage;
-      await service.setLeverage(symbol, leverage, metadata);
-
-      const accountValue = parseFloat(accountBalance.accountValue);
-      const cloudSize = (accountValue * percentage) / 100;
-
-      if (cloudSize < MIN_NOTIONAL) {
-        throw new Error(`Order value ($${cloudSize.toFixed(2)}) is below minimum $${MIN_NOTIONAL}. Increase position size % or account balance.`);
-      }
-
-      const batchOrders = [];
-      let totalCoinSize = 0;
-      let anyBumped = false;
-
-      priceLevels.forEach((level, i) => {
-        const formattedPrice = service.formatPriceCached(level, metadata);
-        const coinSize = cloudSize / level;
-        const { size: formattedSize, wasBumped } = service.ensureMinNotional(coinSize, level, metadata, MIN_NOTIONAL);
-        if (wasBumped) anyBumped = true;
-
-        totalCoinSize += parseFloat(formattedSize);
-
-        const tempId = `${batchTempId}_limit_${i}`;
-        optimisticOrders.push({
-          oid: tempId,
-          coin: symbol,
-          side: 'sell',
-          price: parseFloat(formattedPrice),
-          size: parseFloat(formattedSize),
-          orderType: 'limit',
-          timestamp: Date.now(),
-          isOptimistic: true,
-          tempId,
-        });
-        orderStore.updateOptimisticOrder(symbol, tempId, {
-          price: parseFloat(formattedPrice),
-          size: parseFloat(formattedSize),
-        });
-
-        batchOrders.push({
-          a: metadata.coinIndex,
-          b: false,
-          p: formattedPrice,
-          s: formattedSize,
-          r: false,
-          t: { limit: { tif: 'Gtc' as const } }
-        });
-      });
-
-      const formattedTotalSize = service.formatSizeCached(totalCoinSize, metadata);
-      const stopLossPrice = currentPrice + (8 * priceInterval);
-      const formattedStopLoss = service.formatPriceCached(stopLossPrice, metadata);
-      const slTempId = `${batchTempId}_sl`;
-      optimisticOrders.push({
-        oid: slTempId,
-        coin: symbol,
-        side: 'buy',
-        price: parseFloat(formattedStopLoss),
-        size: totalCoinSize,
-        orderType: 'stop',
-        timestamp: Date.now(),
-        isOptimistic: true,
-        tempId: slTempId,
-      });
-      orderStore.updateOptimisticOrder(symbol, slTempId, {
-        price: parseFloat(formattedStopLoss),
-        size: totalCoinSize,
-      });
-
-      batchOrders.push({
-        a: metadata.coinIndex,
-        b: true,
-        p: formattedStopLoss,
-        s: formattedTotalSize,
-        r: true,
-        t: { trigger: { triggerPx: formattedStopLoss, isMarket: true, tpsl: 'sl' as const } }
-      });
-
-      const takeProfitPrice = currentPrice * (1 - TAKE_PROFIT_PERCENT / 100);
-      const formattedTakeProfit = service.formatPriceCached(takeProfitPrice, metadata);
-      const tpTempId = `${batchTempId}_tp`;
-      optimisticOrders.push({
-        oid: tpTempId,
-        coin: symbol,
-        side: 'buy',
-        price: parseFloat(formattedTakeProfit),
-        size: totalCoinSize,
-        orderType: 'tp',
-        timestamp: Date.now(),
-        isOptimistic: true,
-        tempId: tpTempId,
-      });
-      orderStore.updateOptimisticOrder(symbol, tpTempId, {
-        price: parseFloat(formattedTakeProfit),
-        size: totalCoinSize,
-      });
-
-      batchOrders.push({
-        a: metadata.coinIndex,
-        b: true,
-        p: formattedTakeProfit,
-        s: formattedTotalSize,
-        r: true,
-        t: { trigger: { triggerPx: formattedTakeProfit, isMarket: true, tpsl: 'tp' as const } }
-      });
-
-      const response = await service.placeBatchMixedOrders(batchOrders);
-
-      if (response?.status === 'ok' && response.response?.data?.statuses) {
-        response.response.data.statuses.forEach((status, index) => {
-          if ('resting' in status && status.resting?.oid !== undefined) {
-            const tempId = optimisticOrders[index].tempId;
-            if (tempId) orderStore.confirmOptimisticOrder(symbol, tempId, String(status.resting.oid));
-          }
-        });
-      }
-
-      service.invalidateAccountCache();
-
-      if (anyBumped) {
-        toast.success('Sell cloud placed (some orders bumped to meet $10 minimum)');
-      } else {
-        toast.success('Sell cloud placed');
-      }
-    } catch (error) {
-      previewOrders.forEach(order => {
-        if (order.tempId) orderStore.rollbackOptimisticOrder(symbol, order.tempId);
-      });
-      const errorMessage = error instanceof Error ? error.message : 'Unknown error';
-      toast.error(`Sell cloud failed: ${errorMessage}`);
-      set((state) => ({
-        errors: { ...state.errors, [`sellCloud_${symbol}`]: errorMessage },
-      }));
-      throw error;
-    } finally {
-      set((state) => ({
-        isExecuting: { ...state.isExecuting, [`sellCloud_${symbol}`]: false },
-      }));
-    }
-  },
-
-  smLong: async (params: MarketOrderParams) => {
-    const { service } = get();
-    if (!service) throw new Error('Service not initialized');
-
-    const { symbol, currentPrice, priceInterval, percentage } = params;
-    const orderStore = useOrderStore.getState();
-    const batchTempId = `batch_${Date.now()}`;
-    const optimisticOrders: Partial<Order>[] = [];
-
-    set((state) => ({
-      isExecuting: { ...state.isExecuting, [`smLong_${symbol}`]: true },
-      errors: { ...state.errors, [`smLong_${symbol}`]: null },
-    }));
-
-    const previewOrders: Partial<Order>[] = [
-      {
-        oid: `${batchTempId}_sl`,
-        coin: symbol,
-        side: 'sell',
-        price: currentPrice - (8 * priceInterval),
-        size: 0,
-        orderType: 'stop',
-        timestamp: Date.now(),
-        isOptimistic: true,
-        tempId: `${batchTempId}_sl`,
-      },
-      {
-        oid: `${batchTempId}_tp`,
-        coin: symbol,
-        side: 'sell',
-        price: currentPrice * (1 + TAKE_PROFIT_PERCENT / 100),
-        size: 0,
-        orderType: 'tp',
-        timestamp: Date.now(),
-        isOptimistic: true,
-        tempId: `${batchTempId}_tp`,
-      },
-    ];
-    orderStore.addOptimisticOrders(symbol, previewOrders);
-
-    try {
-      const [accountBalance, metadata] = await Promise.all([
-        service.getAccountBalanceCached(),
-        service.getMetadataCache(symbol)
-      ]);
-
-      const leverage = useSettingsStore.getState().settings.orders.leverage;
-      await service.setLeverage(symbol, leverage, metadata);
-
-      const accountValue = parseFloat(accountBalance.accountValue);
-      const positionSize = (accountValue * percentage) / 100;
-
-      if (positionSize < MIN_NOTIONAL) {
-        throw new Error(`Order value ($${positionSize.toFixed(2)}) is below minimum $${MIN_NOTIONAL}. Increase position size % or account balance.`);
-      }
-
-      const coinSize = positionSize / currentPrice;
-      const { size: formattedSize, wasBumped } = service.ensureMinNotional(coinSize, currentPrice, metadata, MIN_NOTIONAL);
-
-      const stopLossPrice = currentPrice - (8 * priceInterval);
-      const formattedStopLoss = service.formatPriceCached(stopLossPrice, metadata);
-      const slTempId = `${batchTempId}_sl`;
-      optimisticOrders.push({
-        oid: slTempId,
-        coin: symbol,
-        side: 'sell',
-        price: parseFloat(formattedStopLoss),
-        size: parseFloat(formattedSize),
-        orderType: 'stop',
-        timestamp: Date.now(),
-        isOptimistic: true,
-        tempId: slTempId,
-      });
-      orderStore.updateOptimisticOrder(symbol, slTempId, {
-        price: parseFloat(formattedStopLoss),
-        size: parseFloat(formattedSize),
-      });
-
-      const takeProfitPrice = currentPrice * (1 + TAKE_PROFIT_PERCENT / 100);
-      const formattedTakeProfit = service.formatPriceCached(takeProfitPrice, metadata);
-      const tpTempId = `${batchTempId}_tp`;
-      optimisticOrders.push({
-        oid: tpTempId,
-        coin: symbol,
-        side: 'sell',
-        price: parseFloat(formattedTakeProfit),
-        size: parseFloat(formattedSize),
-        orderType: 'tp',
-        timestamp: Date.now(),
-        isOptimistic: true,
-        tempId: tpTempId,
-      });
-      orderStore.updateOptimisticOrder(symbol, tpTempId, {
-        price: parseFloat(formattedTakeProfit),
-        size: parseFloat(formattedSize),
-      });
-
-      const slippage = 0.005;
-      const marketBuyPrice = service.formatPriceCached(currentPrice * (1 + slippage), metadata);
-
-      const [, slResponse, tpResponse] = await Promise.all([
-        service.placeMarketBuy(symbol, formattedSize, marketBuyPrice, metadata),
-        service.placeStopLoss({
-          coin: symbol,
-          triggerPrice: formattedStopLoss,
-          size: formattedSize,
-          isBuy: false,
-        }, metadata),
-        service.placeTakeProfit({
-          coin: symbol,
-          triggerPrice: formattedTakeProfit,
-          size: formattedSize,
-          isBuy: false,
-        }, metadata)
-      ]);
-
-      if (slResponse?.status === 'ok' && slResponse.response?.data?.statuses?.[0]) {
-        const status = slResponse.response.data.statuses[0];
-        if ('resting' in status && status.resting?.oid) {
-          orderStore.confirmOptimisticOrder(symbol, slTempId, String(status.resting.oid));
-        }
-      }
-
-      if (tpResponse?.status === 'ok' && tpResponse.response?.data?.statuses?.[0]) {
-        const status = tpResponse.response.data.statuses[0];
-        if ('resting' in status && status.resting?.oid) {
-          orderStore.confirmOptimisticOrder(symbol, tpTempId, String(status.resting.oid));
-        }
-      }
-
-      service.invalidateAccountCache();
-      toast.success(wasBumped ? 'Market long placed (size bumped to meet $10 minimum)' : 'Market long placed');
-    } catch (error) {
-      previewOrders.forEach(order => {
-        if (order.tempId) orderStore.rollbackOptimisticOrder(symbol, order.tempId);
-      });
-      const errorMessage = error instanceof Error ? error.message : 'Unknown error';
-      toast.error(`Market long failed: ${errorMessage}`);
-      set((state) => ({
-        errors: { ...state.errors, [`smLong_${symbol}`]: errorMessage },
-      }));
-      throw error;
-    } finally {
-      set((state) => ({
-        isExecuting: { ...state.isExecuting, [`smLong_${symbol}`]: false },
-      }));
-    }
-  },
-
-  smShort: async (params: MarketOrderParams) => {
-    const { service } = get();
-    if (!service) throw new Error('Service not initialized');
-
-    const { symbol, currentPrice, priceInterval, percentage } = params;
-    const orderStore = useOrderStore.getState();
-    const batchTempId = `batch_${Date.now()}`;
-    const optimisticOrders: Partial<Order>[] = [];
-
-    set((state) => ({
-      isExecuting: { ...state.isExecuting, [`smShort_${symbol}`]: true },
-      errors: { ...state.errors, [`smShort_${symbol}`]: null },
-    }));
-
-    const previewOrders: Partial<Order>[] = [
-      {
-        oid: `${batchTempId}_sl`,
-        coin: symbol,
-        side: 'buy',
-        price: currentPrice + (8 * priceInterval),
-        size: 0,
-        orderType: 'stop',
-        timestamp: Date.now(),
-        isOptimistic: true,
-        tempId: `${batchTempId}_sl`,
-      },
-      {
-        oid: `${batchTempId}_tp`,
-        coin: symbol,
-        side: 'buy',
-        price: currentPrice * (1 - TAKE_PROFIT_PERCENT / 100),
-        size: 0,
-        orderType: 'tp',
-        timestamp: Date.now(),
-        isOptimistic: true,
-        tempId: `${batchTempId}_tp`,
-      },
-    ];
-    orderStore.addOptimisticOrders(symbol, previewOrders);
-
-    try {
-      const [accountBalance, metadata] = await Promise.all([
-        service.getAccountBalanceCached(),
-        service.getMetadataCache(symbol)
-      ]);
-
-      const leverage = useSettingsStore.getState().settings.orders.leverage;
-      await service.setLeverage(symbol, leverage, metadata);
-
-      const accountValue = parseFloat(accountBalance.accountValue);
-      const positionSize = (accountValue * percentage) / 100;
-
-      if (positionSize < MIN_NOTIONAL) {
-        throw new Error(`Order value ($${positionSize.toFixed(2)}) is below minimum $${MIN_NOTIONAL}. Increase position size % or account balance.`);
-      }
-
-      const coinSize = positionSize / currentPrice;
-      const { size: formattedSize, wasBumped } = service.ensureMinNotional(coinSize, currentPrice, metadata, MIN_NOTIONAL);
-
-      const stopLossPrice = currentPrice + (8 * priceInterval);
-      const formattedStopLoss = service.formatPriceCached(stopLossPrice, metadata);
-      const slTempId = `${batchTempId}_sl`;
-      optimisticOrders.push({
-        oid: slTempId,
-        coin: symbol,
-        side: 'buy',
-        price: parseFloat(formattedStopLoss),
-        size: parseFloat(formattedSize),
-        orderType: 'stop',
-        timestamp: Date.now(),
-        isOptimistic: true,
-        tempId: slTempId,
-      });
-      orderStore.updateOptimisticOrder(symbol, slTempId, {
-        price: parseFloat(formattedStopLoss),
-        size: parseFloat(formattedSize),
-      });
-
-      const takeProfitPrice = currentPrice * (1 - TAKE_PROFIT_PERCENT / 100);
-      const formattedTakeProfit = service.formatPriceCached(takeProfitPrice, metadata);
-      const tpTempId = `${batchTempId}_tp`;
-      optimisticOrders.push({
-        oid: tpTempId,
-        coin: symbol,
-        side: 'buy',
-        price: parseFloat(formattedTakeProfit),
-        size: parseFloat(formattedSize),
-        orderType: 'tp',
-        timestamp: Date.now(),
-        isOptimistic: true,
-        tempId: tpTempId,
-      });
-      orderStore.updateOptimisticOrder(symbol, tpTempId, {
-        price: parseFloat(formattedTakeProfit),
-        size: parseFloat(formattedSize),
-      });
-
-      const slippage = 0.005;
-      const marketSellPrice = service.formatPriceCached(currentPrice * (1 - slippage), metadata);
-
-      const [, slResponse, tpResponse] = await Promise.all([
-        service.placeMarketSell(symbol, formattedSize, marketSellPrice, metadata),
-        service.placeStopLoss({
-          coin: symbol,
-          triggerPrice: formattedStopLoss,
-          size: formattedSize,
-          isBuy: true,
-        }, metadata),
-        service.placeTakeProfit({
-          coin: symbol,
-          triggerPrice: formattedTakeProfit,
-          size: formattedSize,
-          isBuy: true,
-        }, metadata)
-      ]);
-
-      if (slResponse?.status === 'ok' && slResponse.response?.data?.statuses?.[0]) {
-        const status = slResponse.response.data.statuses[0];
-        if ('resting' in status && status.resting?.oid) {
-          orderStore.confirmOptimisticOrder(symbol, slTempId, String(status.resting.oid));
-        }
-      }
-
-      if (tpResponse?.status === 'ok' && tpResponse.response?.data?.statuses?.[0]) {
-        const status = tpResponse.response.data.statuses[0];
-        if ('resting' in status && status.resting?.oid) {
-          orderStore.confirmOptimisticOrder(symbol, tpTempId, String(status.resting.oid));
-        }
-      }
-
-      service.invalidateAccountCache();
-      toast.success(wasBumped ? 'Market short placed (size bumped to meet $10 minimum)' : 'Market short placed');
-    } catch (error) {
-      previewOrders.forEach(order => {
-        if (order.tempId) orderStore.rollbackOptimisticOrder(symbol, order.tempId);
-      });
-      const errorMessage = error instanceof Error ? error.message : 'Unknown error';
-      toast.error(`Market short failed: ${errorMessage}`);
-      set((state) => ({
-        errors: { ...state.errors, [`smShort_${symbol}`]: errorMessage },
-      }));
-      throw error;
-    } finally {
-      set((state) => ({
-        isExecuting: { ...state.isExecuting, [`smShort_${symbol}`]: false },
-      }));
-    }
-  },
-
-  bigLong: async (params: MarketOrderParams) => {
-    const { service } = get();
-    if (!service) throw new Error('Service not initialized');
-
-    const { symbol, currentPrice, priceInterval, percentage } = params;
-    const orderStore = useOrderStore.getState();
-    const batchTempId = `batch_${Date.now()}`;
-    const optimisticOrders: Partial<Order>[] = [];
-
-    set((state) => ({
-      isExecuting: { ...state.isExecuting, [`bigLong_${symbol}`]: true },
-      errors: { ...state.errors, [`bigLong_${symbol}`]: null },
-    }));
-
-    const previewOrders: Partial<Order>[] = [
-      {
-        oid: `${batchTempId}_sl`,
-        coin: symbol,
-        side: 'sell',
-        price: currentPrice - (8 * priceInterval),
-        size: 0,
-        orderType: 'stop',
-        timestamp: Date.now(),
-        isOptimistic: true,
-        tempId: `${batchTempId}_sl`,
-      },
-      {
-        oid: `${batchTempId}_tp`,
-        coin: symbol,
-        side: 'sell',
-        price: currentPrice * (1 + TAKE_PROFIT_PERCENT / 100),
-        size: 0,
-        orderType: 'tp',
-        timestamp: Date.now(),
-        isOptimistic: true,
-        tempId: `${batchTempId}_tp`,
-      },
-    ];
-    orderStore.addOptimisticOrders(symbol, previewOrders);
-
-    try {
-      const [accountBalance, metadata] = await Promise.all([
-        service.getAccountBalanceCached(),
-        service.getMetadataCache(symbol)
-      ]);
-
-      const leverage = useSettingsStore.getState().settings.orders.leverage;
-      await service.setLeverage(symbol, leverage, metadata);
-
-      const accountValue = parseFloat(accountBalance.accountValue);
-      const positionSize = (accountValue * percentage) / 100;
-
-      if (positionSize < MIN_NOTIONAL) {
-        throw new Error(`Order value ($${positionSize.toFixed(2)}) is below minimum $${MIN_NOTIONAL}. Increase position size % or account balance.`);
-      }
-
-      const coinSize = positionSize / currentPrice;
-      const { size: formattedSize, wasBumped } = service.ensureMinNotional(coinSize, currentPrice, metadata, MIN_NOTIONAL);
-
-      const stopLossPrice = currentPrice - (8 * priceInterval);
-      const formattedStopLoss = service.formatPriceCached(stopLossPrice, metadata);
-      const slTempId = `${batchTempId}_sl`;
-      optimisticOrders.push({
-        oid: slTempId,
-        coin: symbol,
-        side: 'sell',
-        price: parseFloat(formattedStopLoss),
-        size: parseFloat(formattedSize),
-        orderType: 'stop',
-        timestamp: Date.now(),
-        isOptimistic: true,
-        tempId: slTempId,
-      });
-      orderStore.updateOptimisticOrder(symbol, slTempId, {
-        price: parseFloat(formattedStopLoss),
-        size: parseFloat(formattedSize),
-      });
-
-      const takeProfitPrice = currentPrice * (1 + TAKE_PROFIT_PERCENT / 100);
-      const formattedTakeProfit = service.formatPriceCached(takeProfitPrice, metadata);
-      const tpTempId = `${batchTempId}_tp`;
-      optimisticOrders.push({
-        oid: tpTempId,
-        coin: symbol,
-        side: 'sell',
-        price: parseFloat(formattedTakeProfit),
-        size: parseFloat(formattedSize),
-        orderType: 'tp',
-        timestamp: Date.now(),
-        isOptimistic: true,
-        tempId: tpTempId,
-      });
-      orderStore.updateOptimisticOrder(symbol, tpTempId, {
-        price: parseFloat(formattedTakeProfit),
-        size: parseFloat(formattedSize),
-      });
-
-      const slippage = 0.005;
-      const marketBuyPrice = service.formatPriceCached(currentPrice * (1 + slippage), metadata);
-
-      const [, slResponse, tpResponse] = await Promise.all([
-        service.placeMarketBuy(symbol, formattedSize, marketBuyPrice, metadata),
-        service.placeStopLoss({
-          coin: symbol,
-          triggerPrice: formattedStopLoss,
-          size: formattedSize,
-          isBuy: false,
-        }, metadata),
-        service.placeTakeProfit({
-          coin: symbol,
-          triggerPrice: formattedTakeProfit,
-          size: formattedSize,
-          isBuy: false,
-        }, metadata)
-      ]);
-
-      if (slResponse?.status === 'ok' && slResponse.response?.data?.statuses?.[0]) {
-        const status = slResponse.response.data.statuses[0];
-        if ('resting' in status && status.resting?.oid) {
-          orderStore.confirmOptimisticOrder(symbol, slTempId, String(status.resting.oid));
-        }
-      }
-
-      if (tpResponse?.status === 'ok' && tpResponse.response?.data?.statuses?.[0]) {
-        const status = tpResponse.response.data.statuses[0];
-        if ('resting' in status && status.resting?.oid) {
-          orderStore.confirmOptimisticOrder(symbol, tpTempId, String(status.resting.oid));
-        }
-      }
-
-      service.invalidateAccountCache();
-      toast.success(wasBumped ? 'Big long placed (size bumped to meet $10 minimum)' : 'Big long placed');
-    } catch (error) {
-      previewOrders.forEach(order => {
-        if (order.tempId) orderStore.rollbackOptimisticOrder(symbol, order.tempId);
-      });
-      const errorMessage = error instanceof Error ? error.message : 'Unknown error';
-      toast.error(`Big long failed: ${errorMessage}`);
-      set((state) => ({
-        errors: { ...state.errors, [`bigLong_${symbol}`]: errorMessage },
-      }));
-      throw error;
-    } finally {
-      set((state) => ({
-        isExecuting: { ...state.isExecuting, [`bigLong_${symbol}`]: false },
-      }));
-    }
-  },
-
-  bigShort: async (params: MarketOrderParams) => {
-    const { service } = get();
-    if (!service) throw new Error('Service not initialized');
-
-    const { symbol, currentPrice, priceInterval, percentage } = params;
-    const orderStore = useOrderStore.getState();
-    const batchTempId = `batch_${Date.now()}`;
-    const optimisticOrders: Partial<Order>[] = [];
-
-    set((state) => ({
-      isExecuting: { ...state.isExecuting, [`bigShort_${symbol}`]: true },
-      errors: { ...state.errors, [`bigShort_${symbol}`]: null },
-    }));
-
-    const previewOrders: Partial<Order>[] = [
-      {
-        oid: `${batchTempId}_sl`,
-        coin: symbol,
-        side: 'buy',
-        price: currentPrice + (8 * priceInterval),
-        size: 0,
-        orderType: 'stop',
-        timestamp: Date.now(),
-        isOptimistic: true,
-        tempId: `${batchTempId}_sl`,
-      },
-      {
-        oid: `${batchTempId}_tp`,
-        coin: symbol,
-        side: 'buy',
-        price: currentPrice * (1 - TAKE_PROFIT_PERCENT / 100),
-        size: 0,
-        orderType: 'tp',
-        timestamp: Date.now(),
-        isOptimistic: true,
-        tempId: `${batchTempId}_tp`,
-      },
-    ];
-    orderStore.addOptimisticOrders(symbol, previewOrders);
-
-    try {
-      const [accountBalance, metadata] = await Promise.all([
-        service.getAccountBalanceCached(),
-        service.getMetadataCache(symbol)
-      ]);
-
-      const leverage = useSettingsStore.getState().settings.orders.leverage;
-      await service.setLeverage(symbol, leverage, metadata);
-
-      const accountValue = parseFloat(accountBalance.accountValue);
-      const positionSize = (accountValue * percentage) / 100;
-
-      if (positionSize < MIN_NOTIONAL) {
-        throw new Error(`Order value ($${positionSize.toFixed(2)}) is below minimum $${MIN_NOTIONAL}. Increase position size % or account balance.`);
-      }
-
-      const coinSize = positionSize / currentPrice;
-      const { size: formattedSize, wasBumped } = service.ensureMinNotional(coinSize, currentPrice, metadata, MIN_NOTIONAL);
-
-      const stopLossPrice = currentPrice + (8 * priceInterval);
-      const formattedStopLoss = service.formatPriceCached(stopLossPrice, metadata);
-      const slTempId = `${batchTempId}_sl`;
-      optimisticOrders.push({
-        oid: slTempId,
-        coin: symbol,
-        side: 'buy',
-        price: parseFloat(formattedStopLoss),
-        size: parseFloat(formattedSize),
-        orderType: 'stop',
-        timestamp: Date.now(),
-        isOptimistic: true,
-        tempId: slTempId,
-      });
-      orderStore.updateOptimisticOrder(symbol, slTempId, {
-        price: parseFloat(formattedStopLoss),
-        size: parseFloat(formattedSize),
-      });
-
-      const takeProfitPrice = currentPrice * (1 - TAKE_PROFIT_PERCENT / 100);
-      const formattedTakeProfit = service.formatPriceCached(takeProfitPrice, metadata);
-      const tpTempId = `${batchTempId}_tp`;
-      optimisticOrders.push({
-        oid: tpTempId,
-        coin: symbol,
-        side: 'buy',
-        price: parseFloat(formattedTakeProfit),
-        size: parseFloat(formattedSize),
-        orderType: 'tp',
-        timestamp: Date.now(),
-        isOptimistic: true,
-        tempId: tpTempId,
-      });
-      orderStore.updateOptimisticOrder(symbol, tpTempId, {
-        price: parseFloat(formattedTakeProfit),
-        size: parseFloat(formattedSize),
-      });
-
-      const slippage = 0.005;
-      const marketSellPrice = service.formatPriceCached(currentPrice * (1 - slippage), metadata);
-
-      const [, slResponse, tpResponse] = await Promise.all([
-        service.placeMarketSell(symbol, formattedSize, marketSellPrice, metadata),
-        service.placeStopLoss({
-          coin: symbol,
-          triggerPrice: formattedStopLoss,
-          size: formattedSize,
-          isBuy: true,
-        }, metadata),
-        service.placeTakeProfit({
-          coin: symbol,
-          triggerPrice: formattedTakeProfit,
-          size: formattedSize,
-          isBuy: true,
-        }, metadata)
-      ]);
-
-      if (slResponse?.status === 'ok' && slResponse.response?.data?.statuses?.[0]) {
-        const status = slResponse.response.data.statuses[0];
-        if ('resting' in status && status.resting?.oid) {
-          orderStore.confirmOptimisticOrder(symbol, slTempId, String(status.resting.oid));
-        }
-      }
-
-      if (tpResponse?.status === 'ok' && tpResponse.response?.data?.statuses?.[0]) {
-        const status = tpResponse.response.data.statuses[0];
-        if ('resting' in status && status.resting?.oid) {
-          orderStore.confirmOptimisticOrder(symbol, tpTempId, String(status.resting.oid));
-        }
-      }
-
-      service.invalidateAccountCache();
-      toast.success(wasBumped ? 'Big short placed (size bumped to meet $10 minimum)' : 'Big short placed');
-    } catch (error) {
-      previewOrders.forEach(order => {
-        if (order.tempId) orderStore.rollbackOptimisticOrder(symbol, order.tempId);
-      });
-      const errorMessage = error instanceof Error ? error.message : 'Unknown error';
-      toast.error(`Big short failed: ${errorMessage}`);
-      set((state) => ({
-        errors: { ...state.errors, [`bigShort_${symbol}`]: errorMessage },
-      }));
-      throw error;
-    } finally {
-      set((state) => ({
-        isExecuting: { ...state.isExecuting, [`bigShort_${symbol}`]: false },
-      }));
-    }
-  },
-
-  placeLimitOrderAtPrice: async (params: LimitOrderAtPriceParams) => {
-    const { service } = get();
-    if (!service) {
-      console.error('Service not initialized');
-      throw new Error('Service not initialized');
-    }
-
+  setService: service => set({ service, isExecuting: {}, errors: {} }),
+
+  buyCloud: p => execute(`buyCloud_${p.symbol}`, s => placeGroup(s, p, true, true)),
+  sellCloud: p => execute(`sellCloud_${p.symbol}`, s => placeGroup(s, p, false, true)),
+  smLong: p => execute(`smLong_${p.symbol}`, s => placeGroup(s, p, true, false)),
+  smShort: p => execute(`smShort_${p.symbol}`, s => placeGroup(s, p, false, false)),
+  bigLong: p => execute(`bigLong_${p.symbol}`, s => placeGroup(s, p, true, false)),
+  bigShort: p => execute(`bigShort_${p.symbol}`, s => placeGroup(s, p, false, false)),
+
+  placeLimitOrderAtPrice: params => execute(`limitOrder_${params.symbol}`, async service => {
     const { symbol, price, isBuy, percentage } = params;
-
-    const tempId = `temp_${Date.now()}_${Math.random()}`;
-    const orderStore = useOrderStore.getState();
-
-    const cachedMid = useSidebarPricesStore.getState().prices[symbol] ?? params.currentPrice ?? price;
-    const initialUseTrigger = (isBuy && price > cachedMid) || (!isBuy && price < cachedMid);
-
-    orderStore.addOptimisticOrder(symbol, {
-      oid: tempId,
-      coin: symbol,
-      side: isBuy ? 'buy' : 'sell',
-      price,
-      size: 0,
-      orderType: initialUseTrigger ? 'trigger' : 'limit',
-      timestamp: Date.now(),
-      isOptimistic: true,
-      tempId: tempId,
-    });
-
-    set((state) => ({
-      isExecuting: { ...state.isExecuting, [`limitOrder_${symbol}`]: true },
-      errors: { ...state.errors, [`limitOrder_${symbol}`]: null },
-    }));
-
+    const cached = useSidebarPricesStore.getState().prices[symbol] ?? params.currentPrice;
+    const type = (mid: number) => (isBuy ? price > mid : price < mid) ? 'trigger' : 'limit';
+    const row = preview(symbol, isBuy ? 'buy' : 'sell', type(cached), price);
     try {
-      const liveMid = await getLiveMid(service, symbol);
-
-      const useTriggerOrder = (isBuy && price > liveMid) || (!isBuy && price < liveMid);
-      const orderType = useTriggerOrder ? 'TRIGGER MARKET' : 'LIMIT';
-
-      if (useTriggerOrder !== initialUseTrigger) {
-        orderStore.updateOptimisticOrder(symbol, tempId, {
-          orderType: useTriggerOrder ? 'trigger' : 'limit',
-        });
-      }
-
-      console.log('[placeLimitOrderAtPrice] Starting:', {
-        symbol,
-        price,
-        liveMid,
-        staleCurrentPrice: params.currentPrice,
-        isBuy,
-        percentage,
-        orderType,
-        reason: isBuy
-          ? (price > liveMid ? 'LONG above current (breakout entry)' : 'LONG below current (pullback entry)')
-          : (price < liveMid ? 'SHORT below current (breakdown entry)' : 'SHORT above current (rally entry)')
-      });
-
-      const [accountBalance, metadata] = await Promise.all([
-        service.getAccountBalanceCached(),
-        service.getMetadataCache(symbol)
+      const orderType = type(await getLiveMid(service, symbol));
+      const [balance, meta] = await Promise.all([
+        service.getAccountBalanceCached(), service.getMetadataCache(symbol),
       ]);
-
-      const leverage = useSettingsStore.getState().settings.orders.leverage;
-      await service.setLeverage(symbol, leverage, metadata);
-
-      const accountValue = parseFloat(accountBalance.accountValue);
-      const positionSize = (accountValue * percentage) / 100;
-
-      if (positionSize < MIN_NOTIONAL) {
-        throw new Error(`Order value ($${positionSize.toFixed(2)}) is below minimum $${MIN_NOTIONAL}. Increase position size % or account balance.`);
-      }
-
-      const coinSize = positionSize / price;
-      const { size: formattedSize, wasBumped } = service.ensureMinNotional(coinSize, price, metadata, MIN_NOTIONAL);
-      const formattedPrice = service.formatPriceCached(price, metadata);
-
-      console.log('[placeLimitOrderAtPrice] Calculated values:', {
-        accountValue,
-        positionSize,
-        coinSize,
-        formattedSize,
-        formattedPrice,
-        wasBumped,
-      });
-
-      orderStore.updateOptimisticOrder(symbol, tempId, {
-        price: parseFloat(formattedPrice),
-        size: parseFloat(formattedSize),
-      });
-
-      let response;
-      if (useTriggerOrder) {
-        response = await service.placeTriggerMarketOrder({
-          coin: symbol,
-          triggerPrice: formattedPrice,
-          size: formattedSize,
-          isBuy,
-        }, metadata);
-        console.log('[placeLimitOrderAtPrice] ✅ Trigger market order placed successfully');
-      } else {
-        response = await service.placeLimitOrder({
-          coin: symbol,
-          isBuy,
-          price: formattedPrice,
-          size: formattedSize,
-          reduceOnly: false,
-        }, metadata);
-        console.log('[placeLimitOrderAtPrice] ✅ Limit order placed successfully');
-      }
-
+      const budget = Number(balance.accountValue) * percentage / 100;
+      if (!(budget >= MIN_NOTIONAL && price > 0)) throw new Error('Invalid price or below $10 minimum');
+      const { size } = service.ensureMinNotional(budget / price, price, meta, MIN_NOTIONAL);
+      const formatted = service.formatPriceCached(price, meta);
+      row.update({ orderType, price: Number(formatted), size: Number(size) });
+      assertCurrent(service);
+      await service.setLeverage(symbol, useSettingsStore.getState().settings.orders.leverage, meta);
+      assertCurrent(service);
+      const response = orderType === 'trigger'
+        ? await service.placeTriggerMarketOrder({ coin: symbol, triggerPrice: formatted, size, isBuy }, meta)
+        : await service.placeLimitOrder({ coin: symbol, isBuy, price: formatted, size, reduceOnly: false }, meta);
       service.invalidateAccountCache();
-      reconcileSingleOrder(symbol, tempId, response, 'Order placed', 'Order placement failed');
-    } catch (error) {
-      orderStore.rollbackOptimisticOrder(symbol, tempId);
-      const errorMessage = error instanceof Error ? error.message : 'Unknown error';
-      console.error('[placeLimitOrderAtPrice] ❌ Error:', error);
-      toast.error(`Order failed: ${errorMessage}`);
-      set((state) => ({
-        errors: { ...state.errors, [`limitOrder_${symbol}`]: errorMessage },
-      }));
-      throw error;
+      reconcileSingleOrder(service, row, response, 'Order placed');
     } finally {
-      set((state) => ({
-        isExecuting: { ...state.isExecuting, [`limitOrder_${symbol}`]: false },
-      }));
+      row.rollback();
     }
-  },
+  }),
 
-  placeExitOrderAtPrice: async (params: ExitOrderAtPriceParams) => {
-    const { service } = get();
-    if (!service) throw new Error('Service not initialized');
-
+  placeExitOrderAtPrice: params => execute(`exitOrder_${params.symbol}`, async service => {
     const { symbol, price, percentage, positionSide, positionSize, currentPrice } = params;
+    const isBuy = positionSide === 'short';
+    const takeProfit = isBuy ? price < currentPrice : price > currentPrice;
+    const row = preview(symbol, isBuy ? 'buy' : 'sell', takeProfit ? 'tp' : 'stop', price);
+    try {
+      const meta = await service.getMetadataCache(symbol);
+      const size = service.formatSizeCached(Math.abs(positionSize) * percentage / 100, meta);
+      const triggerPrice = service.formatPriceCached(price, meta);
+      row.update({ price: Number(triggerPrice), size: Number(size) });
+      const exit = { coin: symbol, triggerPrice, size, isBuy };
+      assertCurrent(service);
+      const response = takeProfit
+        ? await service.placeTakeProfit(exit, meta)
+        : await service.placeStopLoss(exit, meta);
+      reconcileSingleOrder(service, row, response, takeProfit ? 'Take profit placed' : 'Stop loss placed');
+    } finally {
+      row.rollback();
+    }
+  }),
 
-    const isLong = positionSide === 'long';
-    const priceAboveCurrent = price > currentPrice;
+  closePosition: ({ symbol, percentage }) => execute(`closePosition_${symbol}`, async service => {
+    const [positions, currentPrice, metadata] = await Promise.all([
+      service.getOpenPositions(),
+      getLiveMid(service, symbol),
+      service.getMetadataCache(symbol)
+    ]);
 
-    const isTakeProfit = (isLong && priceAboveCurrent) || (!isLong && !priceAboveCurrent);
-    const orderType = isTakeProfit ? 'tp' : 'stop';
+    const position = positions.find(p => p.position.coin === symbol);
 
-    console.log('[placeExitOrderAtPrice] Starting:', {
-      symbol,
-      price,
-      currentPrice,
-      positionSide,
-      percentage,
-      orderType: isTakeProfit ? 'TAKE PROFIT' : 'STOP LOSS',
-      reason: isLong
-        ? (priceAboveCurrent ? 'LONG position, price above (TP)' : 'LONG position, price below (SL)')
-        : (priceAboveCurrent ? 'SHORT position, price above (SL)' : 'SHORT position, price below (TP)')
-    });
+    if (!position) {
+      throw new Error(`No open position for ${symbol}`);
+    }
 
-    const tempId = `temp_${Date.now()}_${Math.random()}`;
-    const orderStore = useOrderStore.getState();
-    const isBuy = !isLong;
+    const fullSize = Math.abs(parseFloat(position.position.szi));
+    const sizeToClose = percentage === 100 ? undefined : ((fullSize * percentage) / 100).toString();
 
-    orderStore.addOptimisticOrder(symbol, {
-      oid: tempId,
+    const isLong = parseFloat(position.position.szi) > 0;
+    const slippage = 0.005;
+    const closePrice = isLong
+      ? service.formatPriceCached(currentPrice * (1 - slippage), metadata)
+      : service.formatPriceCached(currentPrice * (1 + slippage), metadata);
+
+    assertCurrent(service);
+    const response = await service.closePosition({
       coin: symbol,
-      side: isBuy ? 'buy' : 'sell',
-      price,
-      size: 0,
-      orderType,
-      timestamp: Date.now(),
-      isOptimistic: true,
-      tempId: tempId,
+      size: sizeToClose,
+    }, closePrice, metadata, position);
+
+    refreshAccount(service);
+    const status = response?.response?.data?.statuses?.[0];
+    if (!status || !('filled' in status)) throw new Error('Close unconfirmed. Check position.');
+    toast.success(Number(status.filled.totalSz) >= fullSize ? 'Position closed' : `Closed ${status.filled.totalSz} ${symbol}`);
+  }),
+
+  moveStopLoss: ({ coin, percentage }) => execute(`moveStopLoss_${coin}`, async service => {
+    const [positions, mid, meta, orders] = await Promise.all([
+      service.getOpenPositions(), getLiveMid(service, coin), service.getMetadataCache(coin), service.getOpenOrders(),
+    ]);
+    const position = positions.find(p => p.position.coin === coin)?.position;
+    if (!position) throw new Error(`No open position for ${coin}`);
+    const isBuy = Number(position.szi) < 0;
+    const entry = Number(position.entryPx);
+    const triggerPrice = service.formatPriceCached(entry + (mid - entry) * percentage / 100, meta);
+    if (!(Number(triggerPrice) > 0) || (isBuy ? Number(triggerPrice) <= mid : Number(triggerPrice) >= mid)) {
+      throw new Error('Stop would trigger immediately');
+    }
+    const stops = orders.filter(o => {
+      if (o.coin !== coin || !o.isTrigger) return false;
+      const mapped = mapHyperliquidOrder(o);
+      return mapped.orderType === 'stop' && mapped.side === (isBuy ? 'buy' : 'sell');
     });
-
-    set((state) => ({
-      isExecuting: { ...state.isExecuting, [`exitOrder_${symbol}`]: true },
-      errors: { ...state.errors, [`exitOrder_${symbol}`]: null },
-    }));
-
+    if (stops.length > 1) throw new Error('Multiple stops found. No stop was moved.');
+    const existing = stops[0];
+    const amount = Number(existing?.sz) || Math.abs(Number(position.szi));
+    const size = service.formatSizeCached(amount, meta);
+    assertCurrent(service);
+    const row = preview(coin, isBuy ? 'buy' : 'sell', 'stop', Number(triggerPrice));
+    row.update({ size: amount });
     try {
-      const metadata = await service.getMetadataCache(symbol);
-
-      const sizeToExit = (Math.abs(positionSize) * percentage) / 100;
-      const formattedSize = service.formatSizeCached(sizeToExit, metadata);
-      const formattedPrice = service.formatPriceCached(price, metadata);
-
-      orderStore.updateOptimisticOrder(symbol, tempId, {
-        price: parseFloat(formattedPrice),
-        size: parseFloat(formattedSize),
-      });
-
-      let response;
-      if (isTakeProfit) {
-        response = await service.placeTakeProfit({
-          coin: symbol,
-          triggerPrice: formattedPrice,
-          size: formattedSize,
-          isBuy,
-        }, metadata);
-        console.log('[placeExitOrderAtPrice] ✅ Take profit order placed successfully');
-      } else {
-        response = await service.placeStopLoss({
-          coin: symbol,
-          triggerPrice: formattedPrice,
-          size: formattedSize,
-          isBuy,
-        }, metadata);
-        console.log('[placeExitOrderAtPrice] ✅ Stop loss order placed successfully');
+      const exit = { coin, isBuy, size, triggerPrice };
+      const result = existing
+        ? await service.modifyStopLoss(existing.oid, exit, meta)
+        : await service.placeStopLoss(exit, meta);
+      const status = result?.response?.data?.statuses?.[0];
+      const outcome = row.settle(status);
+      if (existing && get().service === service && status && 'resting' in status &&
+          status.resting.oid !== existing.oid) {
+        useOrderStore.getState().confirmCancellation(coin, String(existing.oid));
       }
-
-      reconcileSingleOrder(
-        symbol,
-        tempId,
-        response,
-        `${isTakeProfit ? 'Take profit' : 'Stop loss'} order placed`,
-        'Exit order placement failed',
-      );
-    } catch (error) {
-      orderStore.rollbackOptimisticOrder(symbol, tempId);
-      const errorMessage = error instanceof Error ? error.message : 'Unknown error';
-      console.error('[placeExitOrderAtPrice] ❌ Error:', error);
-      toast.error(`Exit order failed: ${errorMessage}`);
-      set((state) => ({
-        errors: { ...state.errors, [`exitOrder_${symbol}`]: errorMessage },
-      }));
-      throw error;
+      toast.success(outcome === 'filled' ? 'Stop filled' : 'Stop loss moved');
     } finally {
-      set((state) => ({
-        isExecuting: { ...state.isExecuting, [`exitOrder_${symbol}`]: false },
-      }));
+      row.rollback();
+      refreshAccount(service);
     }
+  }),
+
+  cancelEntryOrders: coin => cancel(coin, 'cancelEntry', isEntryOrder),
+  cancelExitOrders: coin => cancel(coin, 'cancelExit', isExitOrder),
+  cancelTPOrders: coin => {
+    const pos = usePositionStore.getState().positions[coin];
+    return cancel(coin, 'cancelTP', order => !!pos && isTpFor(order, pos));
   },
-
-  closePosition: async (params: ClosePositionParams) => {
-    const { service } = get();
-    if (!service) throw new Error('Service not initialized');
-
-    const { symbol, percentage } = params;
-
-    set((state) => ({
-      isExecuting: { ...state.isExecuting, [`closePosition_${symbol}`]: true },
-      errors: { ...state.errors, [`closePosition_${symbol}`]: null },
-    }));
-
-    try {
-      const [positions, currentPrice, metadata] = await Promise.all([
-        service.getOpenPositions(),
-        getLiveMid(service, symbol),
-        service.getMetadataCache(symbol)
-      ]);
-
-      const position = positions.find(p => p.position.coin === symbol);
-
-      if (!position) {
-        throw new Error(`No open position for ${symbol}`);
-      }
-
-      const fullSize = Math.abs(parseFloat(position.position.szi));
-      const sizeToClose = percentage === 100 ? undefined : ((fullSize * percentage) / 100).toString();
-
-      const isLong = parseFloat(position.position.szi) > 0;
-      const slippage = 0.005;
-      const closePrice = isLong
-        ? service.formatPriceCached(currentPrice * (1 - slippage), metadata)
-        : service.formatPriceCached(currentPrice * (1 + slippage), metadata);
-
-      await service.closePosition({
-        coin: symbol,
-        size: sizeToClose,
-      }, closePrice, metadata, position);
-
-      service.invalidateAccountCache();
-      toast.success('Position closed');
-    } catch (error) {
-      const errorMessage = error instanceof Error ? error.message : 'Unknown error';
-      set((state) => ({
-        errors: { ...state.errors, [`closePosition_${symbol}`]: errorMessage },
-      }));
-      throw error;
-    } finally {
-      set((state) => ({
-        isExecuting: { ...state.isExecuting, [`closePosition_${symbol}`]: false },
-      }));
-    }
+  cancelSLOrders: coin => {
+    const pos = usePositionStore.getState().positions[coin];
+    return cancel(coin, 'cancelSL', order => !!pos && isSlFor(order, pos));
   },
-
-  moveStopLoss: async (params: MoveStopLossParams) => {
-    const { service } = get();
-    if (!service) throw new Error('Service not initialized');
-
-    const { coin, percentage } = params;
-    const orderStore = useOrderStore.getState();
-
-    set((state) => ({
-      isExecuting: { ...state.isExecuting, [`moveStopLoss_${coin}`]: true },
-      errors: { ...state.errors, [`moveStopLoss_${coin}`]: null },
-    }));
-
-    const tempId = `temp_${Date.now()}_sl`;
-
-    try {
-      const [positions, currentPrice, metadata] = await Promise.all([
-        service.getOpenPositions(),
-        getLiveMid(service, coin),
-        service.getMetadataCache(coin)
-      ]);
-
-      const assetPosition = positions.find(p => p.position.coin === coin);
-
-      if (!assetPosition) {
-        throw new Error(`No open position found for ${coin}`);
-      }
-
-      const szi = parseFloat(assetPosition.position.szi);
-      const entryPrice = parseFloat(assetPosition.position.entryPx || '0');
-      const side: 'long' | 'short' = szi > 0 ? 'long' : 'short';
-      const size = Math.abs(szi);
-
-      let newStopLossPrice: number;
-      if (side === 'long') {
-        newStopLossPrice = entryPrice + (currentPrice - entryPrice) * (percentage / 100);
-      } else {
-        newStopLossPrice = entryPrice - (entryPrice - currentPrice) * (percentage / 100);
-      }
-
-      const allOrders = await service.getOpenOrders();
-      const stopLossOrders = allOrders.filter((order) => {
-        if (order.coin !== coin) return false;
-        if (!order.isTrigger || !order.isPositionTpsl) return false;
-        const ot = order.orderType?.toLowerCase() || '';
-        return ot.includes('stop market') || order.reduceOnly;
-      });
-
-      stopLossOrders.forEach((order) => {
-        orderStore.markPendingCancellation(coin, String(order.oid));
-      });
-
-      const formattedStopLoss = service.formatPriceCached(newStopLossPrice, metadata);
-      const formattedSize = service.formatSizeCached(size, metadata);
-
-      orderStore.addOptimisticOrder(coin, {
-        oid: tempId,
-        coin,
-        side: side === 'long' ? 'sell' : 'buy',
-        price: parseFloat(formattedStopLoss),
-        size: size,
-        orderType: 'stop',
-        timestamp: Date.now(),
-        isOptimistic: true,
-        tempId,
-      });
-
-      if (stopLossOrders.length > 0) {
-        for (const slOrder of stopLossOrders) {
-          await service.cancelOrder(coin, slOrder.oid, metadata);
-          orderStore.confirmCancellation(coin, String(slOrder.oid));
-        }
-      }
-
-      const slResponse = await service.placeStopLoss({
-        coin,
-        triggerPrice: formattedStopLoss,
-        size: formattedSize,
-        isBuy: side === 'short',
-      }, metadata);
-
-      reconcileSingleOrder(coin, tempId, slResponse, 'Stop loss moved', 'Move stop loss failed');
-    } catch (error) {
-      orderStore.rollbackOptimisticOrder(coin, tempId);
-      const errorMessage = error instanceof Error ? error.message : 'Unknown error';
-      toast.error(`Move stop loss failed: ${errorMessage}`);
-      set((state) => ({
-        errors: { ...state.errors, [`moveStopLoss_${coin}`]: errorMessage },
-      }));
-      throw error;
-    } finally {
-      set((state) => ({
-        isExecuting: { ...state.isExecuting, [`moveStopLoss_${coin}`]: false },
-      }));
-    }
-  },
-
-  cancelEntryOrders: async (symbol: string) => {
-    const { service } = get();
-    if (!service) throw new Error('Service not initialized');
-
-    const orderStore = useOrderStore.getState();
-    const allOrders = orderStore.getAllOrders(symbol);
-    const entryOrders = allOrders.filter(isEntryOrder);
-
-    const optimisticEntries = entryOrders.filter(o => o.isOptimistic && o.tempId);
-    const confirmedEntries = entryOrders.filter(o => !o.isOptimistic);
-    const removedSnapshot = confirmedEntries.map(o => ({ ...o }));
-
-    set((state) => ({
-      isExecuting: { ...state.isExecuting, [`cancelEntry_${symbol}`]: true },
-      errors: { ...state.errors, [`cancelEntry_${symbol}`]: null },
-    }));
-
-    optimisticEntries.forEach(o => orderStore.rollbackOptimisticOrder(symbol, o.tempId!));
-    orderStore.removeOrders(symbol, confirmedEntries.map(o => o.oid));
-
-    try {
-      const metadata = await service.getMetadataCache(symbol);
-      const result = await service.cancelOrdersByOid(metadata, confirmedEntries.map(o => o.oid));
-      const { failedCount } = reconcileBulkCancel(symbol, result, removedSnapshot);
-      if (failedCount > 0) {
-        toast.error(`${failedCount} entry order(s) failed to cancel`);
-      } else {
-        toast.success('Entry orders cancelled');
-      }
-    } catch (error) {
-      orderStore.restoreOrders(symbol, removedSnapshot);
-      const errorMessage = error instanceof Error ? error.message : 'Unknown error';
-      toast.error(`Cancel failed: ${errorMessage}`);
-      set((state) => ({
-        errors: { ...state.errors, [`cancelEntry_${symbol}`]: errorMessage },
-      }));
-      throw error;
-    } finally {
-      set((state) => ({
-        isExecuting: { ...state.isExecuting, [`cancelEntry_${symbol}`]: false },
-      }));
-    }
-  },
-
-  cancelExitOrders: async (symbol: string) => {
-    const { service } = get();
-    if (!service) throw new Error('Service not initialized');
-
-    const orderStore = useOrderStore.getState();
-    const allOrders = orderStore.getAllOrders(symbol);
-    const exitOrders = allOrders.filter(isExitOrder);
-
-    const optimisticExits = exitOrders.filter(o => o.isOptimistic && o.tempId);
-    const confirmedExits = exitOrders.filter(o => !o.isOptimistic);
-    const removedSnapshot = confirmedExits.map(o => ({ ...o }));
-
-    set((state) => ({
-      isExecuting: { ...state.isExecuting, [`cancelExit_${symbol}`]: true },
-      errors: { ...state.errors, [`cancelExit_${symbol}`]: null },
-    }));
-
-    optimisticExits.forEach(o => orderStore.rollbackOptimisticOrder(symbol, o.tempId!));
-    orderStore.removeOrders(symbol, confirmedExits.map(o => o.oid));
-
-    try {
-      const metadata = await service.getMetadataCache(symbol);
-      const result = await service.cancelOrdersByOid(metadata, confirmedExits.map(o => o.oid));
-      const { failedCount } = reconcileBulkCancel(symbol, result, removedSnapshot);
-      if (failedCount > 0) {
-        toast.error(`${failedCount} exit order(s) failed to cancel`);
-      } else {
-        toast.success('Exit orders cancelled');
-      }
-    } catch (error) {
-      orderStore.restoreOrders(symbol, removedSnapshot);
-      const errorMessage = error instanceof Error ? error.message : 'Unknown error';
-      toast.error(`Cancel failed: ${errorMessage}`);
-      set((state) => ({
-        errors: { ...state.errors, [`cancelExit_${symbol}`]: errorMessage },
-      }));
-      throw error;
-    } finally {
-      set((state) => ({
-        isExecuting: { ...state.isExecuting, [`cancelExit_${symbol}`]: false },
-      }));
-    }
-  },
-
-  cancelTPOrders: async (symbol: string) => {
-    const { service } = get();
-    if (!service) throw new Error('Service not initialized');
-
-    const orderStore = useOrderStore.getState();
-    const positionStore = usePositionStore.getState();
-    const position = positionStore.positions[symbol];
-
-    if (!position) {
-      toast.error('No position found');
-      return;
-    }
-
-    const allOrders = orderStore.getAllOrders(symbol);
-    const tpOrders = allOrders.filter(o => isTpFor(o, position));
-
-    if (tpOrders.length === 0) {
-      toast.error('No take profit orders found');
-      return;
-    }
-
-    const optimisticTps = tpOrders.filter(o => o.isOptimistic && o.tempId);
-    const confirmedTps = tpOrders.filter(o => !o.isOptimistic);
-    const removedSnapshot = confirmedTps.map(o => ({ ...o }));
-
-    set((state) => ({
-      isExecuting: { ...state.isExecuting, [`cancelTP_${symbol}`]: true },
-      errors: { ...state.errors, [`cancelTP_${symbol}`]: null },
-    }));
-
-    optimisticTps.forEach(o => orderStore.rollbackOptimisticOrder(symbol, o.tempId!));
-    orderStore.removeOrders(symbol, confirmedTps.map(o => o.oid));
-
-    try {
-      const metadata = await service.getMetadataCache(symbol);
-      const result = await service.cancelOrdersByOid(metadata, confirmedTps.map(o => o.oid));
-      const { failedCount } = reconcileBulkCancel(symbol, result, removedSnapshot);
-      if (failedCount > 0) {
-        toast.error(`${failedCount} take profit order(s) failed to cancel`);
-      } else {
-        toast.success('Take profit orders cancelled');
-      }
-    } catch (error) {
-      orderStore.restoreOrders(symbol, removedSnapshot);
-      const errorMessage = error instanceof Error ? error.message : 'Unknown error';
-      toast.error(`Cancel failed: ${errorMessage}`);
-      set((state) => ({
-        errors: { ...state.errors, [`cancelTP_${symbol}`]: errorMessage },
-      }));
-      throw error;
-    } finally {
-      set((state) => ({
-        isExecuting: { ...state.isExecuting, [`cancelTP_${symbol}`]: false },
-      }));
-    }
-  },
-
-  cancelSLOrders: async (symbol: string) => {
-    const { service } = get();
-    if (!service) throw new Error('Service not initialized');
-
-    const orderStore = useOrderStore.getState();
-    const positionStore = usePositionStore.getState();
-    const position = positionStore.positions[symbol];
-
-    if (!position) {
-      toast.error('No position found');
-      return;
-    }
-
-    const allOrders = orderStore.getAllOrders(symbol);
-    const slOrders = allOrders.filter(o => isSlFor(o, position));
-
-    if (slOrders.length === 0) {
-      toast.error('No stop loss orders found');
-      return;
-    }
-
-    const optimisticSls = slOrders.filter(o => o.isOptimistic && o.tempId);
-    const confirmedSls = slOrders.filter(o => !o.isOptimistic);
-    const removedSnapshot = confirmedSls.map(o => ({ ...o }));
-
-    set((state) => ({
-      isExecuting: { ...state.isExecuting, [`cancelSL_${symbol}`]: true },
-      errors: { ...state.errors, [`cancelSL_${symbol}`]: null },
-    }));
-
-    optimisticSls.forEach(o => orderStore.rollbackOptimisticOrder(symbol, o.tempId!));
-    orderStore.removeOrders(symbol, confirmedSls.map(o => o.oid));
-
-    try {
-      const metadata = await service.getMetadataCache(symbol);
-      const result = await service.cancelOrdersByOid(metadata, confirmedSls.map(o => o.oid));
-      const { failedCount } = reconcileBulkCancel(symbol, result, removedSnapshot);
-      if (failedCount > 0) {
-        toast.error(`${failedCount} stop loss order(s) failed to cancel`);
-      } else {
-        toast.success('Stop loss orders cancelled');
-      }
-    } catch (error) {
-      orderStore.restoreOrders(symbol, removedSnapshot);
-      const errorMessage = error instanceof Error ? error.message : 'Unknown error';
-      toast.error(`Cancel failed: ${errorMessage}`);
-      set((state) => ({
-        errors: { ...state.errors, [`cancelSL_${symbol}`]: errorMessage },
-      }));
-      throw error;
-    } finally {
-      set((state) => ({
-        isExecuting: { ...state.isExecuting, [`cancelSL_${symbol}`]: false },
-      }));
-    }
-  },
-
-  cancelAllOrders: async (symbol: string) => {
-    const { service } = get();
-    if (!service) throw new Error('Service not initialized');
-
-    const orderStore = useOrderStore.getState();
-    const allOrders = orderStore.getAllOrders(symbol);
-
-    const optimisticAll = allOrders.filter(o => o.isOptimistic && o.tempId);
-    const confirmedAll = allOrders.filter(o => !o.isOptimistic);
-    const removedSnapshot = confirmedAll.map(o => ({ ...o }));
-
-    set((state) => ({
-      isExecuting: { ...state.isExecuting, [`cancelAll_${symbol}`]: true },
-      errors: { ...state.errors, [`cancelAll_${symbol}`]: null },
-    }));
-
-    optimisticAll.forEach(o => orderStore.rollbackOptimisticOrder(symbol, o.tempId!));
-    orderStore.removeOrders(symbol, confirmedAll.map(o => o.oid));
-
-    try {
-      const metadata = await service.getMetadataCache(symbol);
-      const result = await service.cancelOrdersByOid(metadata, confirmedAll.map(o => o.oid));
-      const { failedCount } = reconcileBulkCancel(symbol, result, removedSnapshot);
-      if (failedCount > 0) {
-        toast.error(`${failedCount} order(s) failed to cancel`);
-      } else {
-        toast.success('All orders cancelled');
-      }
-    } catch (error) {
-      orderStore.restoreOrders(symbol, removedSnapshot);
-      const errorMessage = error instanceof Error ? error.message : 'Unknown error';
-      toast.error(`Cancel failed: ${errorMessage}`);
-      set((state) => ({
-        errors: { ...state.errors, [`cancelAll_${symbol}`]: errorMessage },
-      }));
-      throw error;
-    } finally {
-      set((state) => ({
-        isExecuting: { ...state.isExecuting, [`cancelAll_${symbol}`]: false },
-      }));
-    }
-  },
-
-  cancelOrder: async (coin: string, oid: string) => {
-    const { service } = get();
-    if (!service) throw new Error('Service not initialized');
-
-    const orderStore = useOrderStore.getState();
-    const allOrders = orderStore.getAllOrders(coin);
-    const order = allOrders.find(o => o.oid === oid);
-
-    if (!order) {
-      throw new Error('Order not found');
-    }
-
-    set((state) => ({
-      isExecuting: { ...state.isExecuting, [`cancel_${oid}`]: true },
-      errors: { ...state.errors, [`cancel_${oid}`]: null },
-    }));
-
-    if (!order.isOptimistic) {
-      orderStore.markPendingCancellation(coin, oid);
-    } else if (order.tempId) {
-      orderStore.rollbackOptimisticOrder(coin, order.tempId);
-      set((state) => ({
-        isExecuting: { ...state.isExecuting, [`cancel_${oid}`]: false },
-      }));
-      return;
-    }
-
-    try {
-      const metadata = await service.getMetadataCache(coin);
-      await service.cancelOrder(coin, parseInt(oid), metadata);
-      orderStore.removeOrders(coin, [oid]);
-    } catch (error) {
-      orderStore.clearPendingCancellation(coin, oid);
-      const errorMessage = error instanceof Error ? error.message : 'Unknown error';
-      toast.error(`Cancel failed: ${errorMessage}`);
-      set((state) => ({
-        errors: { ...state.errors, [`cancel_${oid}`]: errorMessage },
-      }));
-      throw error;
-    } finally {
-      set((state) => ({
-        isExecuting: { ...state.isExecuting, [`cancel_${oid}`]: false },
-      }));
-    }
-  },
+  cancelAllOrders: coin => cancel(coin, 'cancelAll', () => true),
+  cancelOrder: (coin, oid) => cancel(coin, 'cancel', order => order.oid === oid, true),
 }));

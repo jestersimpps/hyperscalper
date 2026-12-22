@@ -16,6 +16,7 @@
     "@tanstack/react-virtual": "^3.13.12",
     "@vercel/analytics": "^1.5.0",
     "chart.js": "^4.5.1",
+    "geist": "1.10.0",
     "lightweight-charts": "^4.2.0",
     "next": "^16.1.6",
     "react": "19.2.0",

@@ -142,7 +142,8 @@ export default function OpenOrdersList({ currentSymbol }: OpenOrdersListProps) {
           <button
             onClick={(e) => handleCancelOrder(order.coin, order.oid, e)}
             className="w-[18px] h-[18px] flex items-center justify-center hover:bg-bearish/30 border border-border-frame text-xs rounded flex-shrink-0"
-            title="Cancel order"
+            disabled={order.isPendingCancellation}
+            title={order.isPendingCancellation ? 'Cancellation pending' : 'Cancel order'}
           >
             ×
           </button>

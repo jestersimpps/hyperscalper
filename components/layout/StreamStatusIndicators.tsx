@@ -1,5 +1,6 @@
 'use client';
 
+import { useGlobalPollingStore } from '@/stores/useGlobalPollingStore';
 import { useWebSocketStatusStore, type WebSocketStreamType } from '@/stores/useWebSocketStatusStore';
 
 const getStatusColor = (status: string) => {
@@ -29,6 +30,8 @@ const getStatusSymbol = (status: string) => {
 };
 
 export default function StreamStatusIndicators() {
+  const staleOrders = useGlobalPollingStore(s => s.staleOrders);
+  const stalePositions = useGlobalPollingStore(s => s.stalePositions);
   const streams = useWebSocketStatusStore((state) => state.streams);
 
   const renderStreamIndicator = (streamType: WebSocketStreamType, label: string) => {
@@ -49,10 +52,17 @@ export default function StreamStatusIndicators() {
   };
 
   return (
-    <div className="hidden md:flex items-center gap-3 px-2 py-1 terminal-border">
-      {renderStreamIndicator('candles', 'CANDLES')}
-      {renderStreamIndicator('trades', 'TRADES')}
-      {renderStreamIndicator('prices', 'PRICES')}
-    </div>
+    <>
+      {(staleOrders || stalePositions) && (
+        <span role="alert" className="text-bearish text-xs font-bold">
+          {staleOrders && stalePositions ? 'Account' : staleOrders ? 'Orders' : 'Positions'} stale
+        </span>
+      )}
+      <div className="hidden md:flex items-center gap-3 px-2 py-1 terminal-border">
+        {renderStreamIndicator('candles', 'CANDLES')}
+        {renderStreamIndicator('trades', 'TRADES')}
+        {renderStreamIndicator('prices', 'PRICES')}
+      </div>
+    </>
   );
 }

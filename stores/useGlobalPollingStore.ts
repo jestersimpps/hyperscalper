@@ -4,9 +4,12 @@ import { useOrderStore } from './useOrderStore';
 import { usePositionStore } from './usePositionStore';
 import { useSymbolVolatilityStore } from './useSymbolVolatilityStore';
 import { useTopSymbolsStore } from './useTopSymbolsStore';
+import { useMarketRegimeStore } from './useMarketRegimeStore';
 import { useCandleStore } from './useCandleStore';
 import { useScannerStore } from './useScannerStore';
 import { useSettingsStore } from './useSettingsStore';
+import { DEFAULT_CANDLE_COUNT } from '@/lib/constants';
+import { INTERVAL_TO_MS } from '@/lib/time-utils';
 import type { TimeInterval } from '@/types';
 import type { PerpsMeta } from '@nktkas/hyperliquid';
 import type { AssetCtx } from '@/lib/services/types';
@@ -22,6 +25,9 @@ interface GlobalPollingStore {
   lastCandlePollTime: number | null;
   isFirstCandleFetch: boolean;
   fastFetchInFlight: boolean;
+  refreshQueued: boolean;
+  staleOrders: boolean;
+  stalePositions: boolean;
   slowFetchInFlight: boolean;
   candleFetchInFlight: boolean;
   lastMetaSnapshot: { meta: PerpsMeta; assetCtxs: AssetCtx[] } | null;
@@ -32,7 +38,7 @@ interface GlobalPollingStore {
   stopGlobalPolling: () => void;
   pauseBackgroundPolling: () => void;
   resumeBackgroundPolling: () => void;
-  fetchFastData: () => Promise<void>;
+  fetchFastData: (force?: boolean) => Promise<void>;
   fetchSlowData: () => Promise<void>;
   fetchCandleData: () => Promise<void>;
   triggerSlowPoll: () => Promise<void>;
@@ -49,48 +55,53 @@ export const useGlobalPollingStore = create<GlobalPollingStore>((set, get) => ({
   lastCandlePollTime: null,
   isFirstCandleFetch: true,
   fastFetchInFlight: false,
+  refreshQueued: false,
+  staleOrders: false,
+  stalePositions: false,
   slowFetchInFlight: false,
   candleFetchInFlight: false,
   lastMetaSnapshot: null,
   lastHigherTfFetch: {},
 
   setService: (service: HyperliquidService) => {
-    set({ service });
+    if (get().service !== service) {
+      get().stopGlobalPolling();
+      set({ ...useGlobalPollingStore.getInitialState(), service });
+    }
     get().startGlobalPolling();
   },
 
-  fetchFastData: async () => {
+  fetchFastData: async (force = false) => {
     const { service, fastFetchInFlight } = get();
-    if (!service || fastFetchInFlight) {
+    if (!service) return;
+    if (fastFetchInFlight) {
+      if (force) set({ refreshQueued: true });
       return;
     }
-
-    set({ fastFetchInFlight: true });
+    set({ fastFetchInFlight: true, refreshQueued: false });
     try {
-      const [ordersData, positionsData] = await Promise.all([
-        service.getOpenOrders().catch(() => []),
-        service.getOpenPositions().catch(() => []),
+      const [orders, positions] = await Promise.allSettled([
+        service.getOpenOrders(), service.getOpenPositions(),
       ]);
-
-      const orderStore = useOrderStore.getState();
-      const positionStore = usePositionStore.getState();
-
-      if (ordersData) {
-        orderStore.updateOrdersFromGlobalPoll(ordersData);
+      if (get().service !== service || get().refreshQueued) return;
+      if (orders.status === 'fulfilled') {
+        useOrderStore.getState().updateOrdersFromGlobalPoll(orders.value);
       }
-
-      if (positionsData) {
-        positionStore.updatePositionsFromGlobalPoll(positionsData);
-        // Seed leverage cache so subsequent setLeverage calls for these
-        // coins skip the signed updateLeverage HTTP roundtrip.
-        service.seedLeverageFromPositions(positionsData);
+      if (positions.status === 'fulfilled') {
+        usePositionStore.getState().updatePositionsFromGlobalPoll(positions.value);
+        service.seedLeverageFromPositions(positions.value);
       }
-
-      set({ lastFastPollTime: Date.now() });
-    } catch {
-      // swallow - next tick will retry
+      set({
+        staleOrders: orders.status === 'rejected',
+        stalePositions: positions.status === 'rejected',
+        lastFastPollTime: orders.status === 'fulfilled' && positions.status === 'fulfilled'
+          ? Date.now() : get().lastFastPollTime,
+      });
     } finally {
-      set({ fastFetchInFlight: false });
+      if (get().service === service) {
+        set({ fastFetchInFlight: false });
+        if (get().refreshQueued) await get().fetchFastData();
+      }
     }
   },
 
@@ -107,24 +118,18 @@ export const useGlobalPollingStore = create<GlobalPollingStore>((set, get) => ({
 
       const metaData = await service.getMetaAndAssetCtxs().catch(() => null);
 
-      if (metaData) {
-        const volatilityStore = useSymbolVolatilityStore.getState();
-
-        volatilityStore.updateFromGlobalPoll(metaData);
-        topSymbolsStore.updateFromGlobalPoll(metaData);
-
-        const symbolsAfterUpdate = topSymbolsStore.symbols.length;
-
-        if (symbolsBeforeUpdate === 0 && symbolsAfterUpdate > 0) {
-          get().fetchCandleData();
-        }
+      if (get().service !== service || !metaData) return;
+      useSymbolVolatilityStore.getState().updateFromGlobalPoll(metaData);
+      topSymbolsStore.updateFromGlobalPoll(metaData);
+      useMarketRegimeStore.getState().updateFromGlobalPoll(metaData);
+      if (symbolsBeforeUpdate === 0 && useTopSymbolsStore.getState().symbols.length > 0) {
+        void get().fetchCandleData();
       }
-
-      set({ lastSlowPollTime: Date.now(), lastMetaSnapshot: metaData ?? get().lastMetaSnapshot });
+      set({ lastSlowPollTime: Date.now(), lastMetaSnapshot: metaData });
     } catch {
       // swallow - next tick will retry
     } finally {
-      set({ slowFetchInFlight: false });
+      if (get().service === service) set({ slowFetchInFlight: false });
     }
   },
 
@@ -136,114 +141,58 @@ export const useGlobalPollingStore = create<GlobalPollingStore>((set, get) => ({
 
     set({ candleFetchInFlight: true });
     try {
-      const candleStore = useCandleStore.getState();
-      const topSymbolsStore = useTopSymbolsStore.getState();
-      const topSymbols = topSymbolsStore.symbols.slice(0, 20);
+      const symbols = useTopSymbolsStore.getState().symbols.slice(0, 20);
+      if (!symbols.length) return;
 
-      if (topSymbols.length === 0) {
-        return;
-      }
-
-      const staggerDelay = 200;
-      let index = 0;
-
-      for (const symbol of topSymbols) {
-        const symbolName = symbol.name;
-
-        if (candleStore.activeSymbol === symbolName) {
-          continue;
-        }
-
-        const existingCandles = candleStore.candles[`${symbolName}-1m`];
-        const hasData = existingCandles && existingCandles.length >= 10;
-
-        const endTime = Date.now();
-        let startTime: number;
-
-        if (isFirstCandleFetch) {
-          startTime = endTime - (1200 * 60 * 1000);
-        } else if (hasData) {
-          startTime = endTime - (10 * 60 * 1000);
-        } else {
-          startTime = endTime - (1200 * 60 * 1000);
-        }
-
-        if (index > 0) {
-          await new Promise(resolve => setTimeout(resolve, staggerDelay));
-        }
-
-        candleStore.fetchCandles(symbolName, '1m', startTime, endTime).catch(() => {
-          // individual symbol failure is non-fatal
-        });
-
-        index++;
-      }
-
-      // Higher-timeframe prefetch for any scanner with 15m/1h enabled.
-      // Cadence: 15m every 5min, 1h every 30min — there's no value polling
-      // faster than the bar resolution.
-      const scannerSettings = useSettingsStore.getState().settings.scanner;
-      const enabledTfs = new Set<TimeInterval>();
-      const collect = (tfs: readonly string[] | undefined) => {
-        if (!tfs) return;
-        for (const tf of tfs) {
-          if (tf === '15m' || tf === '1h') enabledTfs.add(tf as TimeInterval);
-        }
-      };
-      collect(scannerSettings?.cupAndHandleScanner?.timeframes);
-      collect(scannerSettings?.ascendingTriangleScanner?.timeframes);
-      collect(scannerSettings?.stochasticScanner?.timeframes);
-      collect(scannerSettings?.emaAlignmentScanner?.timeframes);
-      collect(scannerSettings?.channelScanner?.timeframes);
-      collect(scannerSettings?.divergenceScanner?.timeframes);
-      collect(scannerSettings?.macdReversalScanner?.timeframes);
-      collect(scannerSettings?.rsiReversalScanner?.timeframes);
-      collect(scannerSettings?.volumeSpikeScanner?.timeframes);
-      collect(scannerSettings?.supportResistanceScanner?.timeframes);
-
-      const tfMinIntervalMs: Record<string, number> = {
-        '15m': 5 * 60 * 1000,
-        '1h': 30 * 60 * 1000,
-      };
-      const tfBarMs: Record<string, number> = {
-        '15m': 15 * 60 * 1000,
-        '1h': 60 * 60 * 1000,
-      };
-
-      const lastFetchMap = { ...get().lastHigherTfFetch };
-      const now = Date.now();
-
-      for (const tf of enabledTfs) {
-        const lastFetch = lastFetchMap[tf] ?? 0;
-        if (now - lastFetch < tfMinIntervalMs[tf]) continue;
-
-        for (const symbol of topSymbols) {
-          const symbolName = symbol.name;
-          if (candleStore.activeSymbol === symbolName) continue;
-
-          if (index > 0) {
-            await new Promise(resolve => setTimeout(resolve, staggerDelay));
+      const scanner = useSettingsStore.getState().settings.scanner;
+      const intervals = new Set<TimeInterval>();
+      if (scanner.enabled) {
+        for (const config of Object.values(scanner)) {
+          if (config?.enabled && Array.isArray(config.timeframes)) {
+            for (const tf of config.timeframes) {
+              if (tf === '15m' || tf === '1h') intervals.add(tf);
+            }
           }
-
-          const endTime = Date.now();
-          const startTime = endTime - 1200 * tfBarMs[tf];
-
-          candleStore.fetchCandles(symbolName, tf, startTime, endTime).catch(() => {});
-          index++;
         }
-
-        lastFetchMap[tf] = now;
       }
 
-      set({
-        lastCandlePollTime: Date.now(),
-        isFirstCandleFetch: false,
-        lastHigherTfFetch: lastFetchMap,
-      });
-    } catch {
-      // swallow - next tick will retry
+      const last = { ...get().lastHigherTfFetch };
+      const jobs: { coin: string; tf: TimeInterval }[] = symbols.map(s => ({ coin: s.name, tf: '1m' }));
+      for (const tf of intervals) {
+        const period = tf === '15m' ? 300_000 : 1_800_000;
+        for (const { name: coin } of symbols.slice(0, scanner.topMarkets)) {
+          if (Date.now() - (last[coin + '-' + tf] ?? 0) >= period) jobs.push({ coin, tf });
+        }
+      }
+
+      // Stagger launches and cap outstanding requests on slow connections.
+      const running = new Set<Promise<void>>();
+      const run = async (coin: string, tf: TimeInterval) => {
+        const store = useCandleStore.getState();
+        const key = coin + '-' + tf;
+        if (store.activeSymbol === coin || store.loading[key]) return;
+        const cached = store.candles[key];
+        const end = Date.now();
+        const ms = INTERVAL_TO_MS[tf];
+        const full = end - DEFAULT_CANDLE_COUNT * ms;
+        const start = !isFirstCandleFetch && cached?.length >= 10
+          ? Math.max(full, Math.min(cached[cached.length - 1].time, end - 10 * ms))
+          : full;
+        await store.fetchCandles(coin, tf, start, end);
+        if (tf !== '1m' && !useCandleStore.getState().errors[key]) last[key] = end;
+      };
+      for (const [index, { coin, tf }] of jobs.entries()) {
+        if (index) await new Promise(resolve => setTimeout(resolve, 200));
+        if (running.size >= 4) await Promise.race(running);
+        if (get().service !== service) return;
+        const job = run(coin, tf).catch(() => {}).finally(() => running.delete(job));
+        running.add(job);
+      }
+      await Promise.all(running);
+      if (get().service !== service) return;
+      set({ lastCandlePollTime: Date.now(), isFirstCandleFetch: false, lastHigherTfFetch: last });
     } finally {
-      set({ candleFetchInFlight: false });
+      if (get().service === service) set({ candleFetchInFlight: false });
     }
   },
 

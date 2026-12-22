@@ -142,25 +142,7 @@ describe('useOrderStore — updateOrdersFromGlobalPoll reconciliation', () => {
       timestamp: Date.now() - 11_000, // 11s ago
     });
 
-    // Need at least one entry for SYMBOL in the poll to drive the cleanup branch.
-    useOrderStore.getState().updateOrdersFromGlobalPoll([
-      {
-        coin: SYMBOL,
-        oid: 999,
-        side: 'A',
-        limitPx: '999',
-        sz: '999',
-        timestamp: Date.now(),
-        orderType: 'Limit',
-      },
-    ]);
-
+    useOrderStore.getState().updateOrdersFromGlobalPoll([]);
     expect(useOrderStore.getState().optimisticOrders[SYMBOL]).toBeUndefined();
   });
-
-  // CAVEAT (worth flagging): if the global poll returns NO orders for SYMBOL
-  // (e.g. all orders have just filled and disappeared from the open-orders
-  // feed), the cleanup branch is never entered for SYMBOL — the stale
-  // optimistic order will sit there indefinitely. Not testable as a bug today
-  // because the loop only iterates symbols present in the poll response.
 });

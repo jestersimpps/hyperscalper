@@ -1,4 +1,5 @@
 import { create } from 'zustand';
+import { getWebSocketService } from '@/lib/websocket/websocket-singleton';
 import type { ExchangeWebSocketService } from '@/lib/websocket/exchange-websocket.interface';
 import { useWebSocketStatusStore } from '@/stores/useWebSocketStatusStore';
 
@@ -6,6 +7,7 @@ interface SidebarPricesStore {
   prices: Record<string, number>;
   lastUpdate: number;
   isSubscribed: boolean;
+  refCount: number;
   subscriptionId: string | null;
   wsService: ExchangeWebSocketService | null;
   cleanup: (() => void) | null;
@@ -19,6 +21,7 @@ export const useSidebarPricesStore = create<SidebarPricesStore>((set, get) => ({
   prices: {},
   lastUpdate: 0,
   isSubscribed: false,
+  refCount: 0,
   subscriptionId: null,
   wsService: null,
   cleanup: null,
@@ -27,23 +30,19 @@ export const useSidebarPricesStore = create<SidebarPricesStore>((set, get) => ({
     const { isSubscribed } = get();
 
     if (isSubscribed) {
+      set({ refCount: get().refCount + 1 });
       return;
     }
 
-    const init = async () => {
-      const { getWebSocketService } = await import('@/lib/websocket/websocket-singleton');
-      const { service, trackSubscription } = getWebSocketService('hyperliquid');
-      const cleanup = trackSubscription();
+    const { service, trackSubscription } = getWebSocketService('hyperliquid');
+    const cleanup = trackSubscription();
 
-      const subscriptionId = service.subscribeToAllMids((mids) => {
-        set({ prices: mids, lastUpdate: Date.now() });
-      });
+    const subscriptionId = service.subscribeToAllMids((mids) => {
+      set({ prices: mids, lastUpdate: Date.now() });
+    });
 
-      useWebSocketStatusStore.getState().setStreamSubscriptionCount('prices', 1);
-      set({ isSubscribed: true, subscriptionId, wsService: service, cleanup });
-    };
-
-    init();
+    useWebSocketStatusStore.getState().setStreamSubscriptionCount('prices', 1);
+    set({ isSubscribed: true, refCount: 1, subscriptionId, wsService: service, cleanup });
   },
 
   unsubscribe: () => {
@@ -53,10 +52,14 @@ export const useSidebarPricesStore = create<SidebarPricesStore>((set, get) => ({
       return;
     }
 
+    if (get().refCount > 1) {
+      set({ refCount: get().refCount - 1 });
+      return;
+    }
     if (wsService) wsService.unsubscribe(subscriptionId);
     if (cleanup) cleanup();
     useWebSocketStatusStore.getState().setStreamSubscriptionCount('prices', 0);
-    set({ isSubscribed: false, subscriptionId: null, wsService: null, cleanup: null, prices: {} });
+    set({ isSubscribed: false, refCount: 0, lastUpdate: 0, subscriptionId: null, wsService: null, cleanup: null, prices: {} });
   },
 
   getPrice: (coin: string) => {

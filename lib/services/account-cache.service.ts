@@ -3,8 +3,10 @@ import type { AccountBalance } from './types';
 
 export class AccountBalanceCache {
   private static instance: AccountBalanceCache;
-  private balance: AccountBalance | null = null;
-  private lastFetch: number = 0;
+  private balances = new WeakMap<HyperliquidService, Map<string, {
+    value: Promise<AccountBalance>;
+    fetchedAt: number;
+  }>>();
   private readonly TTL = 5000;
 
   private constructor() {}
@@ -17,18 +19,28 @@ export class AccountBalanceCache {
   }
 
   async getBalance(service: HyperliquidService, user?: string): Promise<AccountBalance> {
-    if (this.balance && Date.now() - this.lastFetch < this.TTL) {
-      return this.balance;
+    let entries = this.balances.get(service);
+    if (!entries) {
+      entries = new Map();
+      this.balances.set(service, entries);
     }
+    const key = user?.toLowerCase() ?? '';
+    const cached = entries.get(key);
+    if (cached && Date.now() - cached.fetchedAt < this.TTL) return cached.value;
 
-    this.balance = await service.getAccountBalance(user);
-    this.lastFetch = Date.now();
-    return this.balance;
+    const value = service.getAccountBalance(user);
+    entries.set(key, { value, fetchedAt: Date.now() });
+    try {
+      return await value;
+    } catch (error) {
+      if (entries.get(key)?.value === value) entries.delete(key);
+      throw error;
+    }
   }
 
-  invalidate(): void {
-    this.balance = null;
-    this.lastFetch = 0;
+  invalidate(service?: HyperliquidService): void {
+    if (service) this.balances.delete(service);
+    else this.balances = new WeakMap();
   }
 }
 

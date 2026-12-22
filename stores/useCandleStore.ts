@@ -1,4 +1,5 @@
 import { create } from 'zustand';
+import { getWebSocketService } from '@/lib/websocket/websocket-singleton';
 import type { CandleData, TimeInterval } from '@/types';
 import type { ExchangeWebSocketService } from '@/lib/websocket/exchange-websocket.interface';
 import { useWebSocketStatusStore } from '@/stores/useWebSocketStatusStore';
@@ -95,7 +96,7 @@ export const useCandleStore = create<CandleStore>((set, get) => ({
     set({ activeSymbol: coin });
   },
 
-  fetchCandles: async (coin, interval, _startTime, _endTime) => {
+  fetchCandles: async (coin, interval, startTime, endTime) => {
     const key = getCandleKey(coin, interval);
     const { loading, service } = get();
 
@@ -107,10 +108,7 @@ export const useCandleStore = create<CandleStore>((set, get) => ({
       return;
     }
 
-    const intervalMs = INTERVAL_TO_MS[interval];
-    const actualEndTime = Date.now();
-    const actualStartTime = actualEndTime - (1200 * intervalMs);
-
+    const before = get().candles[key];
     set((state) => ({
       loading: { ...state.loading, [key]: true },
       errors: { ...state.errors, [key]: null },
@@ -120,8 +118,7 @@ export const useCandleStore = create<CandleStore>((set, get) => ({
       const data = await service.getCandles({
         coin,
         interval,
-        startTime: actualStartTime,
-        endTime: actualEndTime,
+        startTime, endTime,
       });
       return data.map((candle) => formatCandle(candle, coin));
     };
@@ -136,9 +133,19 @@ export const useCandleStore = create<CandleStore>((set, get) => ({
         formattedData = await attempt();
       }
 
+      if (get().service !== service) return;
       touch(key);
       set((state) => {
-        const nextCandles = { ...state.candles, [key]: formattedData };
+        const current = state.candles[key] ?? [];
+        const byTime = new Map(current.map(c => [c.time, c]));
+        const latest = current[current.length - 1];
+        for (const bar of formattedData) {
+          // Preserve ticks that arrived after the snapshot was requested.
+          if (current !== before && latest && bar.time === latest.time) continue;
+          byTime.set(bar.time, bar);
+        }
+        const merged = [...byTime.values()].sort((a, b) => a.time - b.time).slice(-MAX_CANDLES);
+        const nextCandles = { ...state.candles, [key]: merged };
         const afterEvict = evictIfNeeded(nextCandles, state.subscriptions, state.activeSymbol);
         return {
           candles: afterEvict ?? nextCandles,
@@ -146,6 +153,7 @@ export const useCandleStore = create<CandleStore>((set, get) => ({
         };
       });
     } catch (error) {
+      if (get().service !== service) return;
       set((state) => ({
         errors: { ...state.errors, [key]: error instanceof Error ? error.message : 'Unknown error' },
         loading: { ...state.loading, [key]: false },
@@ -170,66 +178,61 @@ export const useCandleStore = create<CandleStore>((set, get) => ({
       return;
     }
 
-    const initWebSocket = async () => {
-      const { getWebSocketService } = await import('@/lib/websocket/websocket-singleton');
-      const { service, trackSubscription } = getWebSocketService('hyperliquid');
+    const { service, trackSubscription } = getWebSocketService('hyperliquid');
 
-      const cleanup = trackSubscription();
+    const cleanup = trackSubscription();
 
-      const subscriptionId = service.subscribeToCandles(
-        { coin, interval },
-        (candle) => {
-          const state = get();
-          const existingCandles = state.candles[key] || [];
-          const formattedCandle = formatCandle(candle, coin);
+    const subscriptionId = service.subscribeToCandles(
+      { coin, interval },
+      (candle) => {
+        const state = get();
+        const existingCandles = state.candles[key] || [];
+        const formattedCandle = formatCandle(candle, coin);
 
-          // Drop WS ticks that arrive before REST history lands. Writing a
-          // single-candle array here causes the chart to render only that
-          // one bar if the REST fetch later fails or is skipped. The
-          // in-progress bar this tick represents will be in the REST
-          // response anyway, and subsequent ticks will update it.
-          if (existingCandles.length === 0) {
-            return;
-          }
-
-          const lastCandle = existingCandles[existingCandles.length - 1];
-
-          if (candle.time === lastCandle.time) {
-            const updatedCandles = existingCandles.slice();
-            updatedCandles[updatedCandles.length - 1] = formattedCandle;
-
-            set((state) => ({
-              candles: { ...state.candles, [key]: updatedCandles },
-            }));
-          } else if (candle.time > lastCandle.time) {
-            const updatedCandles = [...existingCandles, formattedCandle];
-            const limitedCandles = updatedCandles.length > MAX_CANDLES
-              ? updatedCandles.slice(-MAX_CANDLES)
-              : updatedCandles;
-
-            set((state) => ({
-              candles: { ...state.candles, [key]: limitedCandles },
-            }));
-          }
+        // Drop WS ticks that arrive before REST history lands. Writing a
+        // single-candle array here causes the chart to render only that
+        // one bar if the REST fetch later fails or is skipped. The
+        // in-progress bar this tick represents will be in the REST
+        // response anyway, and subsequent ticks will update it.
+        if (existingCandles.length === 0) {
+          return;
         }
-      );
 
-      set((state) => {
-        const newSubscriptions = {
-          ...state.subscriptions,
-          [key]: { subscriptionId, cleanup, refCount: 1 }
-        };
-        const subscriptionCount = Object.keys(newSubscriptions).length;
-        useWebSocketStatusStore.getState().setStreamSubscriptionCount('candles', subscriptionCount);
+        const lastCandle = existingCandles[existingCandles.length - 1];
 
-        return {
-          wsService: service,
-          subscriptions: newSubscriptions,
-        };
-      });
-    };
+        if (candle.time === lastCandle.time) {
+          const updatedCandles = existingCandles.slice();
+          updatedCandles[updatedCandles.length - 1] = formattedCandle;
 
-    initWebSocket();
+          set((state) => ({
+            candles: { ...state.candles, [key]: updatedCandles },
+          }));
+        } else if (candle.time > lastCandle.time) {
+          const updatedCandles = [...existingCandles, formattedCandle];
+          const limitedCandles = updatedCandles.length > MAX_CANDLES
+            ? updatedCandles.slice(-MAX_CANDLES)
+            : updatedCandles;
+
+          set((state) => ({
+            candles: { ...state.candles, [key]: limitedCandles },
+          }));
+        }
+      }
+    );
+
+    set((state) => {
+      const newSubscriptions = {
+        ...state.subscriptions,
+        [key]: { subscriptionId, cleanup, refCount: 1 }
+      };
+      const subscriptionCount = Object.keys(newSubscriptions).length;
+      useWebSocketStatusStore.getState().setStreamSubscriptionCount('candles', subscriptionCount);
+
+      return {
+        wsService: service,
+        subscriptions: newSubscriptions,
+      };
+    });
   },
 
   unsubscribeFromCandles: (coin, interval) => {
@@ -291,7 +294,7 @@ export const useCandleStore = create<CandleStore>((set, get) => ({
         startTime: lastTime,
         endTime: now,
       });
-      if (data.length === 0) return;
+      if (get().service !== service || data.length === 0) return;
 
       const formatted = data.map((c) => formatCandle(c, coin));
 
@@ -308,7 +311,7 @@ export const useCandleStore = create<CandleStore>((set, get) => ({
     } catch {
       // Swallow — next WS tick or next reconnect will retry
     } finally {
-      set((state) => ({ loading: { ...state.loading, [key]: false } }));
+      if (get().service === service) set((state) => ({ loading: { ...state.loading, [key]: false } }));
     }
   },
 
@@ -416,6 +419,7 @@ const resync = () => {
   const service = state.service;
   if (service) {
     service.getAllMids().then((mids) => {
+      if (useCandleStore.getState().service !== service) return;
       const parsed: Record<string, number> = {};
       for (const [coin, px] of Object.entries(mids)) {
         const n = parseFloat(px as string);

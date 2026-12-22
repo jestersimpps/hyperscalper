@@ -19,8 +19,6 @@ export class MetadataCache {
   private universePromise: Promise<Awaited<ReturnType<HyperliquidService['publicClient']['meta']>>> | null = null;
   private universeFetchedAt: number = 0;
 
-  private constructor() {}
-
   static getInstance(): MetadataCache {
     if (!MetadataCache.instance) {
       MetadataCache.instance = new MetadataCache();

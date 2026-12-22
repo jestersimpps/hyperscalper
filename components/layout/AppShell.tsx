@@ -8,6 +8,7 @@ import Sidepanel from '@/components/layout/Sidepanel';
 import WalletIndicator from '@/components/layout/WalletIndicator';
 import WalletStats from '@/components/layout/WalletStats';
 import StreamStatusIndicators from '@/components/layout/StreamStatusIndicators';
+import MarketRegimeIndicator from '@/components/layout/MarketRegimeIndicator';
 import { MobileTabBar } from '@/components/layout/MobileTabBar';
 import CalendarIcon from '@/components/icons/CalendarIcon';
 import EyeIcon from '@/components/icons/EyeIcon';
@@ -33,14 +34,16 @@ interface AppShellProps {
 export default function AppShell({ selectedSymbol, children }: AppShellProps) {
   const pathname = usePathname();
   const router = useRouter();
-  const coin = pathname?.split('/')[2]?.toUpperCase() || 'BTC';
+  const coin = selectedSymbol || 'BTC';
   const address = useAddressFromUrl();
   const isTradesView = pathname?.includes('/trades');
   const isWatchlistView = pathname?.includes('/watchlist');
 
   const position = usePositionStore((state) => state.positions[coin]);
   const allPositions = usePositionStore((state) => state.positions);
-  const orders = useOrderStore((state) => state.orders[coin]) || [];
+  const confirmed = useOrderStore(state => state.orders[coin]);
+  const optimistic = useOrderStore(state => state.optimisticOrders[coin]);
+  const orders = useMemo(() => [...(confirmed ?? []), ...(optimistic ?? [])], [confirmed, optimistic]);
   const getDecimals = useSymbolMetaStore((state) => state.getDecimals);
   const decimals = useMemo(() => getDecimals(coin), [getDecimals, coin]);
   const orderSettings = useSettingsStore((state) => state.settings.orders);
@@ -313,6 +316,7 @@ export default function AppShell({ selectedSymbol, children }: AppShellProps) {
         {/* Right: Navigation Icons + Wallet Indicator */}
         <div className="flex items-center gap-1 md:gap-3 flex-shrink-0">
           <StreamStatusIndicators />
+          <MarketRegimeIndicator />
           <WalletStats />
           <button
             onClick={() => address && router.push(`/${address}/trades`)}
