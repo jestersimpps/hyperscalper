@@ -7,6 +7,7 @@ export interface StochasticValue {
 }
 
 export interface EmaAlignmentValue {
+  sourceTime: number;
   ema1: number;
   ema2: number;
   ema3: number;
@@ -29,6 +30,8 @@ export interface ChannelValue {
 }
 
 export interface DivergenceValue {
+  timeframe: TimeInterval;
+  confirmedAt: number;
   type: 'bullish' | 'bearish' | 'hidden-bullish' | 'hidden-bearish';
   startTime: number;
   endTime: number;

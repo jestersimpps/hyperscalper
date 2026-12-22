@@ -7,10 +7,12 @@ export function aggregate1mTo5m(candles1m: TransformedCandle[]): TransformedCand
 
   const candles5m: TransformedCandle[] = [];
 
-  for (let i = 0; i < candles1m.length; i += 5) {
+  // Align the rolling buffer to exchange boundaries. A feed gap must not
+  // move subsequent buckets or join minutes from different five-minute bars.
+  for (let i = 0; i < candles1m.length; i++) {
+    if (candles1m[i].time % 300_000 !== 0) continue;
     const chunk = candles1m.slice(i, i + 5);
-
-    if (chunk.length === 0) continue;
+    if (chunk.some((bar, j) => bar.time !== chunk[0].time + j * 60_000)) continue;
 
     const aggregated: TransformedCandle = {
       time: chunk[0].time,
@@ -22,6 +24,7 @@ export function aggregate1mTo5m(candles1m: TransformedCandle[]): TransformedCand
     };
 
     candles5m.push(aggregated);
+    i += chunk.length - 1;
   }
 
   return candles5m;

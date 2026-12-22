@@ -44,6 +44,7 @@ import {
   type DivergenceOptions
 } from '@/lib/indicators';
 import { aggregate1mTo5m } from '@/lib/candle-aggregator';
+import { INTERVAL_TO_MS } from '@/lib/time-utils';
 import { useCandleStore } from '@/stores/useCandleStore';
 import { yieldToMain } from '@/lib/performance-utils';
 
@@ -339,6 +340,7 @@ export class ScannerService {
 
         if (emaAlignment) {
           const emaValue: EmaAlignmentValue = {
+            sourceTime: candles[candles.length - 1].time,
             timeframe,
             alignmentType: emaAlignment.type,
             barsAgo: emaAlignment.barsAgo,
@@ -669,6 +671,11 @@ export class ScannerService {
             const signalType: 'bullish' | 'bearish' = isBullish ? 'bullish' : 'bearish';
 
             const divergenceValue: DivergenceValue = {
+              timeframe,
+              // Both pivots must have their full right-hand window. The last
+              // candle of that window may still be forming when scanned.
+              confirmedAt: Math.max(recentDivergence.endTime, recentDivergence.rsiEndTime ?? 0)
+                + (config.pivotStrength + 1) * INTERVAL_TO_MS[timeframe],
               type: recentDivergence.type,
               startTime: recentDivergence.startTime,
               endTime: recentDivergence.endTime,
