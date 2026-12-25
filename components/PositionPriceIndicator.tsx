@@ -4,6 +4,7 @@ import { useOrderStore } from '@/stores/useOrderStore';
 import { useSymbolMetaStore } from '@/stores/useSymbolMetaStore';
 import { useTradingStore } from '@/stores/useTradingStore';
 import { getInvertedColorClass } from '@/lib/inverted-utils';
+import { formatPrice } from '@/lib/format-utils';
 import type { Order } from '@/models/Order';
 
 interface PositionPriceIndicatorProps {
@@ -65,7 +66,7 @@ export const PositionPriceIndicator = memo(({ symbol, invertedMode }: PositionPr
   const decimals = useSymbolMetaStore.getState().getDecimals(symbol);
 
   const formatPriceValue = (price: number) => {
-    return price.toFixed(decimals.price);
+    return formatPrice(price, decimals.price);
   };
 
   const slPercent = slPrice ? getPositionPercent(slPrice) : null;

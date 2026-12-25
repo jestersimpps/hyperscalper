@@ -1,4 +1,5 @@
 import toast from 'react-hot-toast';
+import { formatCoinPrice } from '@/lib/format-utils';
 import type { AssetPosition, FrontendOrder } from '@nktkas/hyperliquid';
 
 const formatAddress = (address: string) => {
@@ -17,7 +18,7 @@ export function notifyNewPosition(
   const entryPx = parseFloat(position.position.entryPx);
 
   toast.success(
-    `${displayName} opened ${side} ${position.position.coin}\nSize: ${size.toFixed(4)} @ $${entryPx.toFixed(2)}`,
+    `${displayName} opened ${side} ${position.position.coin}\nSize: ${size.toFixed(4)} @ $${formatCoinPrice(position.position.coin, entryPx)}`,
     {
       duration: 6000,
     }
@@ -89,7 +90,7 @@ export function notifyNewOrder(
   const price = order.isTrigger ? parseFloat(order.triggerPx || '0') : parseFloat(order.limitPx || '0');
 
   toast(
-    `${displayName} placed ${side} order ${order.coin}\nSize: ${size.toFixed(4)} @ $${price.toFixed(2)}`,
+    `${displayName} placed ${side} order ${order.coin}\nSize: ${size.toFixed(4)} @ $${formatCoinPrice(order.coin, price)}`,
     {
       duration: 6000,
     }
@@ -107,7 +108,7 @@ export function notifyRemovedOrder(
   const price = order.isTrigger ? parseFloat(order.triggerPx || '0') : parseFloat(order.limitPx || '0');
 
   toast(
-    `${displayName} cancelled ${side} order ${order.coin}\nSize: ${size.toFixed(4)} @ $${price.toFixed(2)}`,
+    `${displayName} cancelled ${side} order ${order.coin}\nSize: ${size.toFixed(4)} @ $${formatCoinPrice(order.coin, price)}`,
     {
       duration: 6000,
     }

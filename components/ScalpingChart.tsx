@@ -43,7 +43,8 @@ import {
 import { createForecastCalibrator, displayForecast } from '@/lib/forecast';
 import { getCandleTimeWindow } from '@/lib/time-utils';
 import { DEFAULT_CANDLE_COUNT } from '@/lib/constants';
-import { invertCandles } from '@/lib/candle-utils';
+import { invertCandles, isLatestCandleUpdate } from '@/lib/candle-utils';
+import { mirrorPrice } from '@/lib/inverted-utils';
 import { calculateBreakevenPrice } from '@/lib/breakeven-utils';
 import {
   projectEMAAlongPath,
@@ -262,8 +263,10 @@ export default function ScalpingChart({ coin, interval, onPriceUpdate, onChartRe
   const orderLinesRef = useRef<Map<string, { line: IPriceLine; sig: string }>>(new Map());
   const cachedTrendlinesRef = useRef<Trendlines>({ supportLine: [], resistanceLine: [] });
   const lastTrendlineCalculationRef = useRef<number>(0);
-  const lastSeriesKeyRef = useRef<string>('');
+  const drawnRef = useRef<{ series: ISeriesApi<'Candlestick'>; key: string; candles: CandleData[]; reference: number | undefined } | null>(null);
+  const onChartClickRef = useRef(onChartClick);
   const [chartReady, setChartReady] = useState(false);
+  const [chartVersion, setChartVersion] = useState(0);
   const [divergencePoints, setDivergencePoints] = useState<DivergencePoint[]>([]);
   const candlesBufferRef = useRef<CandleData[]>([]);
 
@@ -271,8 +274,7 @@ export default function ScalpingChart({ coin, interval, onPriceUpdate, onChartRe
   const storeCandles = useCandleStore((state) => state.candles[candleKey]) || [];
   const storeLoading = useCandleStore((state) => state.loading[candleKey]) || false;
   const candleService = useCandleStore((state) => state.service);
-  const getDecimals = useSymbolMetaStore((state) => state.getDecimals);
-  const decimals = getDecimals(coin);
+  const decimals = useSymbolMetaStore(useShallow((state) => state.getDecimals(coin)));
 
   const candles = isExternalData && candleData ? candleData : storeCandles;
   const isLoading = isExternalData ? false : storeLoading;
@@ -307,10 +309,13 @@ export default function ScalpingChart({ coin, interval, onPriceUpdate, onChartRe
   const allMacdCandles = isExternalData && macdCandleData ? macdCandleData : storeMacdCandles;
 
   useEffect(() => {
+    onChartClickRef.current = onChartClick;
+  }, [onChartClick]);
+
+  useEffect(() => {
     let mounted = true;
     let resizeHandler: (() => void) | null = null;
-    let containerClickHandler: ((event: MouseEvent) => void) | null = null;
-    const canvasElements: HTMLCanvasElement[] = [];
+    const orderLines = orderLinesRef.current;
 
       const initChart = async () => {
       if (!chartContainerRef.current || !mounted) return;
@@ -601,49 +606,20 @@ export default function ScalpingChart({ coin, interval, onPriceUpdate, onChartRe
 
         window.addEventListener('resize', resizeHandler);
 
-        if (onChartClick && chartContainerRef.current) {
-          const canvases = chartContainerRef.current.querySelectorAll('canvas');
+        chart.subscribeClick(({ point, time }) => {
+          const drawn = drawnRef.current;
+          const price = point && candleSeriesRef.current?.coordinateToPrice(point.y);
+          if (!drawn || price === null || price === undefined) return;
 
-          if (canvases.length > 0) {
-            containerClickHandler = (event: MouseEvent) => {
-              const target = event.currentTarget as HTMLCanvasElement;
-              if (!target || !candleSeriesRef.current) return;
-
-              const rect = target.getBoundingClientRect();
-              const x = event.clientX - rect.left;
-              const y = event.clientY - rect.top;
-
-              const price = candleSeriesRef.current.coordinateToPrice(y);
-              const time = chart.timeScale().coordinateToTime(x);
-
-              if (price !== null && price !== undefined) {
-                let timestamp: number;
-                if (!time) {
-                  timestamp = Date.now();
-                } else if (typeof time === 'number') {
-                  timestamp = time * 1000;
-                } else {
-                  timestamp = Date.now();
-                }
-
-                onChartClick({
-                  time: timestamp,
-                  price: price
-                });
-              }
-            };
-
-            if (containerClickHandler) {
-              canvases.forEach((canvas) => {
-                canvas.addEventListener('click', containerClickHandler!);
-                canvasElements.push(canvas);
-              });
-            }
-          }
-        }
+          onChartClickRef.current?.({
+            time: typeof time === 'number' ? time * 1000 : Date.now(),
+            price: mirrorPrice(price, drawn.reference),
+          });
+        });
 
         if (mounted) {
           setChartReady(true);
+          setChartVersion((version) => version + 1);
           if (onChartReady) {
             onChartReady(chart);
           }
@@ -660,19 +636,14 @@ export default function ScalpingChart({ coin, interval, onPriceUpdate, onChartRe
       if (resizeHandler) {
         window.removeEventListener('resize', resizeHandler);
       }
-      if (containerClickHandler) {
-        canvasElements.forEach((canvas) => {
-          canvas.removeEventListener('click', containerClickHandler!);
-        });
-      }
       if (rafRef.current) {
         cancelAnimationFrame(rafRef.current);
         rafRef.current = null;
-        pendingUpdateRef.current = false;
       }
       if (chartRef.current) {
         chartRef.current.remove();
         chartRef.current = null;
+        orderLines.clear();
         candleSeriesRef.current = null;
         volumeSeriesRef.current = null;
         ema1SeriesRef.current = null;
@@ -685,6 +656,12 @@ export default function ScalpingChart({ coin, interval, onPriceUpdate, onChartRe
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps -- chart re-init must be tightly scoped; using stable string keys for variant/timeframe sets to avoid re-creating on every settings tick
   }, [simplifiedView, macdSettings.showMultiTimeframe, stochasticSettings.showMultiVariant, enabledMacdTimeframesKey, enabledStochVariantsKey]);
+
+  useEffect(() => {
+    candleSeriesRef.current?.applyOptions({
+      priceFormat: { type: 'price', precision: decimals.price, minMove: 1 / Math.pow(10, decimals.price) },
+    });
+  }, [chartVersion, decimals.price]);
 
   // Handle stochastic visibility toggle
   useEffect(() => {
@@ -1015,6 +992,16 @@ export default function ScalpingChart({ coin, interval, onPriceUpdate, onChartRe
     return [];
   }, [emaSettings.ema1.enabled, emaSettings.ema2.enabled, emaSettings.ema3.enabled, ema1, ema2, ema3, displayCandles]);
 
+  const signalMarkers = useMemo<ChartMarker[]>(() => {
+    if (chartSettings?.showSignalMarkers === false) return [];
+    return [...pivotMarkers, ...divergenceMarkers, ...crossoverMarkers, ...macdReversalMarkers, ...rsiReversalMarkers]
+      .sort((a, b) => (a.time as number) - (b.time as number));
+  }, [chartSettings?.showSignalMarkers, pivotMarkers, divergenceMarkers, crossoverMarkers, macdReversalMarkers, rsiReversalMarkers]);
+
+  const enabledEmaPeriods = [emaSettings.ema1, emaSettings.ema2, emaSettings.ema3]
+    .map(ema => ema.enabled ? ema.period : 0)
+    .join(',');
+
   const rawForecast = useMemo(() => {
     if (!showForecast || candles.length < 5) return [];
     const intervalMs = INTERVAL_TO_MS[interval];
@@ -1038,20 +1025,14 @@ export default function ScalpingChart({ coin, interval, onPriceUpdate, onChartRe
   const forecastFan = useMemo(() => displayForecast(rawForecast, reference), [rawForecast, reference]);
 
   const rafRef = useRef<number | null>(null);
-  const pendingUpdateRef = useRef(false);
 
   const updateChartWithRAF = useCallback((updateFn: () => void) => {
-    if (pendingUpdateRef.current) return;
-
-    pendingUpdateRef.current = true;
-
     if (rafRef.current) {
       cancelAnimationFrame(rafRef.current);
     }
 
     rafRef.current = requestAnimationFrame(() => {
       rafRef.current = null;
-      pendingUpdateRef.current = false;
       if (!chartRef.current) return;
       updateFn();
     });
@@ -1119,18 +1100,14 @@ export default function ScalpingChart({ coin, interval, onPriceUpdate, onChartRe
     }));
 
     const lastCandle = displayCandles[displayCandles.length - 1];
-    const newBarTime = (lastCandle.time / 1000) as number;
-    const existingSeriesData = candleSeriesRef.current.data();
-    const seriesLastTime = existingSeriesData.length > 0
-      ? (existingSeriesData[existingSeriesData.length - 1].time as number)
-      : null;
-    const seriesKey = `${coin}-${interval}`;
-    const keyChanged = lastSeriesKeyRef.current !== seriesKey;
-    if (keyChanged) lastSeriesKeyRef.current = seriesKey;
-    const canUpdateInPlace = !keyChanged && seriesLastTime !== null && newBarTime >= seriesLastTime;
+    const drawn = drawnRef.current;
+    const next = { series: candleSeriesRef.current, key: `${coin}-${interval}-${reference ?? ''}-${enabledEmaPeriods}`, candles, reference };
+    const canUpdateInPlace = drawn?.series === next.series && drawn.key === next.key
+      && isLatestCandleUpdate(drawn.candles, candles);
 
     if (!canUpdateInPlace) {
       updateChartWithRAF(() => {
+        drawnRef.current = next;
         candleSeriesRef.current?.setData(candleData);
         volumeSeriesRef.current?.setData(volumeData);
 
@@ -1163,17 +1140,9 @@ export default function ScalpingChart({ coin, interval, onPriceUpdate, onChartRe
         } else {
           ema3SeriesRef.current?.setData([]);
         }
-
-        const showSignals = chartSettings?.showSignalMarkers !== false;
-        const allMarkers = showSignals
-          ? (crossoverMarkers.length > 0
-              ? [...pivotMarkers, ...divergenceMarkers, ...crossoverMarkers, ...macdReversalMarkers, ...rsiReversalMarkers]
-              : [...pivotMarkers, ...divergenceMarkers, ...macdReversalMarkers, ...rsiReversalMarkers])
-          : [];
-
-        candleSeriesRef.current?.setMarkers([...allMarkers].sort((a, b) => (a.time as number) - (b.time as number)));
       });
     } else {
+      drawnRef.current = next;
       candleSeriesRef.current.update(candleData[candleData.length - 1]);
       volumeSeriesRef.current?.update(volumeData[volumeData.length - 1]);
 
@@ -1209,8 +1178,12 @@ export default function ScalpingChart({ coin, interval, onPriceUpdate, onChartRe
     if (onPriceUpdate) {
       onPriceUpdate(lastCandle.close);
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- markers/RAF callback intentionally not in deps to avoid re-runs that would reset chart data on every marker recompute
-  }, [displayCandles, chartReady, onPriceUpdate, ema1, ema2, ema3, macdResult, rsi, emaSettings.ema1.enabled, emaSettings.ema2.enabled, emaSettings.ema3.enabled, stochasticSettings.showMultiVariant, stochasticSettings.showDivergence, stochasticSettings.variants, interval, coin, isExternalData, chartSettings]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- RAF callback is stable; reference and EMA periods change together with the listed data
+  }, [displayCandles, chartReady, chartVersion, onPriceUpdate, ema1, ema2, ema3, macdResult, rsi, emaSettings.ema1.enabled, emaSettings.ema2.enabled, emaSettings.ema3.enabled, stochasticSettings.showMultiVariant, stochasticSettings.showDivergence, stochasticSettings.variants, interval, coin, isExternalData, chartSettings]);
+
+  useEffect(() => {
+    if (chartReady) candleSeriesRef.current?.setMarkers(signalMarkers);
+  }, [chartReady, chartVersion, signalMarkers]);
 
   useEffect(() => {
     if (!chartReady || !forecastSeriesRef.current) return;
@@ -1902,7 +1875,7 @@ export default function ScalpingChart({ coin, interval, onPriceUpdate, onChartRe
     });
 
     // eslint-disable-next-line react-hooks/exhaustive-deps -- candles/displayCandles intentionally excluded; order line diffing is keyed off orders only
-  }, [orders, chartReady, chartSettings?.invertedMode]);
+  }, [orders, chartReady, chartVersion, chartSettings?.invertedMode, reference]);
 
   useEffect(() => {
     const linesMap = orderLinesRef.current;

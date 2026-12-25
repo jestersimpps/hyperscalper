@@ -16,6 +16,7 @@ export interface FakeServiceOptions {
 export const DEFAULT_METADATA: SymbolMetadata = {
   coinIndex: 42,
   sizeDecimals: 3,
+  maxLeverage: 50,
   timestamp: Date.now(),
 };
 

@@ -8,7 +8,7 @@ export const useKeyboardShortcuts = (bindings: KeyBinding[], enabled: boolean = 
     }
 
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (shouldIgnoreEvent(event)) {
+      if (event.repeat || shouldIgnoreEvent(event)) {
         return;
       }
 

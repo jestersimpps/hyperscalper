@@ -2,6 +2,7 @@
 
 import { memo, useMemo } from 'react';
 import type { DailyPnlSummary } from '@/stores/useUserFillsStore';
+import { parseLocalDateKey } from '@/lib/time-utils';
 
 interface MonthlyStatisticsProps {
   dailySummaries: DailyPnlSummary[];
@@ -42,7 +43,7 @@ function MonthlyStatistics({ dailySummaries }: MonthlyStatisticsProps) {
     );
 
     const formatDate = (dateString: string): string => {
-      const date = new Date(dateString);
+      const date = parseLocalDateKey(dateString);
       return date.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
     };
 

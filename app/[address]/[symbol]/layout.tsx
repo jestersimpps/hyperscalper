@@ -1,6 +1,7 @@
 'use client';
 
 import { use, ReactNode, useEffect } from 'react';
+import { normalizeSymbol } from '@/lib/symbol-utils';
 
 interface SymbolLayoutProps {
   children: ReactNode;
@@ -9,11 +10,11 @@ interface SymbolLayoutProps {
 
 export default function SymbolLayout({ children, params }: SymbolLayoutProps) {
   const { symbol } = use(params);
-  const upperSymbol = symbol.toUpperCase();
+  const coin = normalizeSymbol(symbol);
 
   useEffect(() => {
-    document.title = `${upperSymbol} - HyperScalper`;
-  }, [upperSymbol]);
+    document.title = `${coin} - HyperScalper`;
+  }, [coin]);
 
   return (
     <>

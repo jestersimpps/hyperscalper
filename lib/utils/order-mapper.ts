@@ -3,7 +3,7 @@ import type { FrontendOrder } from '@nktkas/hyperliquid';
 
 export function mapHyperliquidOrder(order: FrontendOrder): Order {
   const side = order.side?.toUpperCase() === 'A' ? 'sell' : 'buy';
-  const size = Math.abs(parseFloat(order.origSz || order.sz || '0'));
+  const size = Math.abs(parseFloat(order.sz || order.origSz || '0'));
 
   let orderType: OrderType = 'limit';
   let price = 0;

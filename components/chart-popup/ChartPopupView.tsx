@@ -2,6 +2,7 @@
 
 import { useState, useMemo, useEffect } from 'react';
 import { useRouter } from 'next/navigation';
+import { useShallow } from 'zustand/react/shallow';
 import ScalpingChart from '@/components/ScalpingChart';
 import { useSymbolMetaStore } from '@/stores/useSymbolMetaStore';
 import { useCandleStore } from '@/stores/useCandleStore';
@@ -25,8 +26,7 @@ export default function ChartPopupView({ coin, address }: ChartPopupViewProps) {
   const [currentPrice, setCurrentPrice] = useState(0);
   const [selectedTimeframe, setSelectedTimeframe] = useState<'1m' | '5m' | '15m' | '1h'>('1m');
   const [showStochastic, setShowStochastic] = useState(true);
-  const getDecimals = useSymbolMetaStore((state) => state.getDecimals);
-  const decimals = useMemo(() => getDecimals(coin), [getDecimals, coin]);
+  const decimals = useSymbolMetaStore(useShallow((state) => state.getDecimals(coin)));
 
   useLocalStorageSync();
 

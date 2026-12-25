@@ -41,7 +41,7 @@ function WalletStats() {
       try {
         const [accountBalance, fills] = await Promise.all([
           service.getAccountBalance(address).catch(() => null),
-          service.getUserFillsByTime(startOfTodayMs(), Date.now(), address).catch(() => [] as Awaited<ReturnType<typeof service.getUserFillsByTime>>),
+          service.getUserFillsByTime(startOfTodayMs(), Date.now(), address).catch(() => null),
         ]);
 
         if (cancelled) return;
@@ -50,8 +50,9 @@ function WalletStats() {
           setBalance(parseFloat(accountBalance.accountValue));
         }
 
-        const net = fills.reduce((sum, f) => sum + f.closedPnl - f.fee, 0);
-        setNetPnl(net);
+        if (fills) {
+          setNetPnl(fills.reduce((sum, f) => sum + f.closedPnl - f.fee, 0));
+        }
       } finally {
         inFlight.current = false;
       }

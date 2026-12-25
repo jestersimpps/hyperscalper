@@ -1,5 +1,6 @@
 'use client';
 
+import { formatCoinPrice } from '@/lib/format-utils';
 import type { WalletData } from '@/models/WatchedWallet';
 import WalletStatistics from './WalletStatistics';
 
@@ -97,7 +98,7 @@ export default function WalletDetailPanel({ data }: WalletDetailPanelProps) {
                     </div>
                     <div>
                       <span className="text-primary-muted">Entry: </span>
-                      <span className="text-primary">${entryPx.toFixed(2)}</span>
+                      <span className="text-primary">${formatCoinPrice(pos.position.coin, entryPx)}</span>
                     </div>
                     <div>
                       <span className="text-primary-muted">P&L: </span>
@@ -121,7 +122,7 @@ export default function WalletDetailPanel({ data }: WalletDetailPanelProps) {
               const side = order.side === 'A' ? 'sell' : 'buy';
               const isBuy = side === 'buy';
               const sideColor = isBuy ? 'text-bullish' : 'text-bearish';
-              const size = Math.abs(parseFloat(order.origSz || order.sz || '0'));
+              const size = Math.abs(parseFloat(order.sz || order.origSz || '0'));
               const price = order.isTrigger ? parseFloat(order.triggerPx || '0') : parseFloat(order.limitPx || '0');
 
               return (
@@ -137,7 +138,7 @@ export default function WalletDetailPanel({ data }: WalletDetailPanelProps) {
                     </div>
                     <div>
                       <span className="text-primary-muted">Price: </span>
-                      <span className="text-primary">${price.toFixed(2)}</span>
+                      <span className="text-primary">${formatCoinPrice(order.coin, price)}</span>
                     </div>
                   </div>
                 </div>
@@ -170,7 +171,7 @@ export default function WalletDetailPanel({ data }: WalletDetailPanelProps) {
                     </div>
                     <div>
                       <span className="text-primary-muted">Price: </span>
-                      <span className="text-primary">${fill.price.toFixed(2)}</span>
+                      <span className="text-primary">${formatCoinPrice(fill.coin, fill.price)}</span>
                     </div>
                     <div>
                       <span className="text-primary-muted">P&L: </span>
@@ -225,7 +226,7 @@ export default function WalletDetailPanel({ data }: WalletDetailPanelProps) {
                     {event.price !== undefined && (
                       <div>
                         <span className="text-primary-muted">Price: </span>
-                        <span className="text-primary">${event.price.toFixed(2)}</span>
+                        <span className="text-primary">${formatCoinPrice(event.coin, event.price)}</span>
                       </div>
                     )}
                     {event.pnl !== undefined && (

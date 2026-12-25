@@ -1,3 +1,8 @@
+// Mirrors a price around the chart's reference. Applying it twice returns the original price.
+export function mirrorPrice(price: number, reference: number | undefined): number {
+  return reference === undefined ? price : 2 * reference - price;
+}
+
 export function getInvertedColorClass(normalClass: string, invertedMode: boolean): string {
   if (!invertedMode) return normalClass;
 

@@ -1,6 +1,7 @@
 import ChartPopupView from '@/components/chart-popup/ChartPopupView';
 import type { Metadata } from 'next';
 import { symbolStaticParams } from '@/lib/static-params';
+import { normalizeSymbol } from '@/lib/symbol-utils';
 
 interface ChartPopupPageProps {
   params: Promise<{
@@ -15,16 +16,16 @@ export function generateStaticParams(): Array<{ address: string; symbol: string 
 
 export async function generateMetadata({ params }: ChartPopupPageProps): Promise<Metadata> {
   const { symbol } = await params;
-  const upperSymbol = symbol.toUpperCase();
+  const coin = normalizeSymbol(symbol);
 
   return {
-    title: `${upperSymbol} Chart | Hyperscalper`,
-    description: `${upperSymbol} chart popup window for multi-monitor trading setup`,
+    title: `${coin} Chart | Hyperscalper`,
+    description: `${coin} chart popup window for multi-monitor trading setup`,
   };
 }
 
 export default async function ChartPopupPage({ params }: ChartPopupPageProps) {
   const { address, symbol } = await params;
 
-  return <ChartPopupView coin={symbol} address={address} />;
+  return <ChartPopupView coin={normalizeSymbol(symbol)} address={address} />;
 }

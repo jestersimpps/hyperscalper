@@ -1,21 +1,21 @@
 'use client';
 
-import { useMemo, useEffect } from 'react';
+import { useEffect } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import MultiTimeframeChart from '@/components/MultiTimeframeChart';
 import { useSymbolMetaStore } from '@/stores/useSymbolMetaStore';
 import { useCandleStore } from '@/stores/useCandleStore';
 import { getCandleTimeWindow } from '@/lib/time-utils';
+import { formatPrice } from '@/lib/format-utils';
 import type { TimeInterval } from '@/types';
 
 interface MultiChartViewProps {
   coin: string;
 }
 
-export default function MultiChartView({ coin: symbol }: MultiChartViewProps) {
-  const coin = symbol.toUpperCase();
+export default function MultiChartView({ coin }: MultiChartViewProps) {
   const service = useCandleStore(state => state.service);
-  const getDecimals = useSymbolMetaStore((state) => state.getDecimals);
-  const decimals = useMemo(() => getDecimals(coin), [getDecimals, coin]);
+  const decimals = useSymbolMetaStore(useShallow((state) => state.getDecimals(coin)));
 
   const fetchCandles = useCandleStore((state) => state.fetchCandles);
   const subscribeToCandles = useCandleStore((state) => state.subscribeToCandles);
@@ -47,7 +47,7 @@ export default function MultiChartView({ coin: symbol }: MultiChartViewProps) {
         <div className="terminal-border p-2 flex-none m-2">
           <div className="text-center">
             <span className="text-primary text-lg font-bold tracking-wider">
-              {coin}/USD {currentPrice > 0 && `- $${currentPrice.toFixed(decimals.price)}`}
+              {coin}/USD {currentPrice > 0 && `- $${formatPrice(currentPrice, decimals.price)}`}
             </span>
             <span className="text-primary-muted text-xs ml-4 uppercase tracking-wider">
               Multi-Timeframe View

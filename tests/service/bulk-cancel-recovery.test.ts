@@ -9,6 +9,7 @@ const WALLET = '0xf39Fd6e51aad88F6F4ce6aB8827279cfFFb92266';
 const METADATA: SymbolMetadata = {
   coinIndex: 0,
   sizeDecimals: 5,
+  maxLeverage: 50,
   timestamp: Date.now(),
 };
 

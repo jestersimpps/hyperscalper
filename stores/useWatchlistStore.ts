@@ -193,6 +193,8 @@ const fetchWithTimeout = <T,>(promise: Promise<T>, timeoutMs: number): Promise<T
   ]);
 };
 
+const fetchesInFlight = new Map<string, HyperliquidService>();
+
 export const useWatchlistStore = create<WatchlistStore>((set, get) => ({
   watchedWallets: [],
   walletData: new Map(),
@@ -302,36 +304,40 @@ export const useWatchlistStore = create<WatchlistStore>((set, get) => ({
   },
 
   fetchWalletData: async (address: string) => {
-    const { service, watchedWallets, walletData } = get();
-    if (!service) return;
-
+    const { service } = get();
     const normalizedAddress = address.toLowerCase();
-    const wallet = watchedWallets.find(w => w.address === normalizedAddress);
-    const previousData = walletData.get(normalizedAddress);
-    const isFollowed = wallet?.isFollowed || false;
+    if (!service || fetchesInFlight.get(normalizedAddress) === service) return;
 
-    set({
-      watchedWallets: watchedWallets.map(w =>
-        w.address === normalizedAddress ? { ...w, isLoading: true } : w
+    const updateWallet = (changes: Partial<WatchedWallet>): void => set(state => ({
+      watchedWallets: state.watchedWallets.map(w =>
+        w.address === normalizedAddress ? { ...w, ...changes } : w
       )
-    });
+    }));
+
+    fetchesInFlight.set(normalizedAddress, service);
+    updateWallet({ isLoading: true });
 
     try {
-      const now = Date.now();
-      const thirtyDaysAgo = now - 30 * 24 * 60 * 60 * 1000;
+      const thirtyDaysAgo = Date.now() - 30 * 24 * 60 * 60 * 1000;
       const TIMEOUT_MS = 30000;
 
       const results = await Promise.allSettled([
         fetchWithTimeout(service.getOpenPositions(address), TIMEOUT_MS),
         fetchWithTimeout(service.getOpenOrders(address), TIMEOUT_MS),
-        fetchWithTimeout(service.getUserFillsByTime(thirtyDaysAgo, now, address), TIMEOUT_MS),
+        fetchWithTimeout(service.getLatestUserFills(address), TIMEOUT_MS),
         fetchWithTimeout(service.getAccountBalance(address), TIMEOUT_MS)
       ]);
 
-      const positions = results[0].status === 'fulfilled' ? results[0].value : [];
-      const orders = results[1].status === 'fulfilled' ? results[1].value : [];
-      const recentFills = results[2].status === 'fulfilled' ? results[2].value : [];
-      const balance = results[3].status === 'fulfilled' ? results[3].value : undefined;
+      const wallet = get().watchedWallets.find(w => w.address === normalizedAddress);
+      if (!wallet || get().service !== service) return;
+
+      const previousData = get().walletData.get(normalizedAddress);
+      const isFollowed = wallet.isFollowed || false;
+
+      const positions = results[0].status === 'fulfilled' ? results[0].value : previousData?.positions;
+      const orders = results[1].status === 'fulfilled' ? results[1].value : previousData?.orders;
+      const fills = results[2].status === 'fulfilled' ? results[2].value.filter(f => f.time >= thirtyDaysAgo) : null;
+      const balance = results[3].status === 'fulfilled' ? results[3].value : previousData?.balance;
 
       if (results[0].status === 'rejected') {
         console.error(`Failed to fetch positions for ${address}:`, results[0].reason);
@@ -346,12 +352,17 @@ export const useWatchlistStore = create<WatchlistStore>((set, get) => ({
         console.error(`Failed to fetch balance for ${address}:`, results[3].reason);
       }
 
-      const statistics = calculateStatistics(recentFills, positions);
+      if (!positions || !orders) throw new Error('Positions or orders unavailable');
+
+      const statistics = fills ? calculateStatistics(fills, positions) : previousData?.statistics;
+      const recentFills = fills
+        ? fills.sort((a, b) => b.time - a.time).slice(0, 50)
+        : previousData?.recentFills ?? [];
 
       let changeHistory = previousData?.changeHistory || loadChangeHistoryFromStorage().get(normalizedAddress) || [];
 
       if (previousData) {
-        const walletNickname = wallet?.nickname;
+        const walletNickname = wallet.nickname;
 
         const previousPositions = previousData.positions;
         const currentPositions = positions;
@@ -476,24 +487,15 @@ export const useWatchlistStore = create<WatchlistStore>((set, get) => ({
         address: normalizedAddress,
         positions,
         orders,
-        recentFills: recentFills.sort((a, b) => b.time - a.time).slice(0, 50),
+        recentFills,
         balance,
         statistics,
         lastFetched: Date.now(),
         changeHistory
       };
 
-      const updatedWalletData = new Map(walletData);
-      updatedWalletData.set(normalizedAddress, newWalletData);
-
-      set({
-        walletData: updatedWalletData,
-        watchedWallets: watchedWallets.map(w =>
-          w.address === normalizedAddress
-            ? { ...w, isLoading: false, lastFetched: Date.now() }
-            : w
-        )
-      });
+      set(state => ({ walletData: new Map(state.walletData).set(normalizedAddress, newWalletData) }));
+      updateWallet({ lastFetched: Date.now() });
 
       const snapshots = loadWalletSnapshotsFromStorage();
       snapshots.set(normalizedAddress, {
@@ -505,12 +507,11 @@ export const useWatchlistStore = create<WatchlistStore>((set, get) => ({
       saveWalletSnapshotsToStorage(snapshots);
     } catch (error) {
       console.error(`Failed to fetch data for wallet ${address}:`, error);
-
-      set({
-        watchedWallets: watchedWallets.map(w =>
-          w.address === normalizedAddress ? { ...w, isLoading: false } : w
-        )
-      });
+    } finally {
+      if (fetchesInFlight.get(normalizedAddress) === service) {
+        fetchesInFlight.delete(normalizedAddress);
+        updateWallet({ isLoading: false });
+      }
     }
   },
 

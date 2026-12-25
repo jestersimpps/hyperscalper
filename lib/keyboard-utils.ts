@@ -28,35 +28,12 @@ export const matchesKey = (
   event: KeyboardEvent,
   key: string,
   modifiers?: KeyModifiers
-): boolean => {
-  const eventKey = event.key.toLowerCase();
-  const targetKey = key.toLowerCase();
-
-  if (eventKey !== targetKey) {
-    return false;
-  }
-
-  if (modifiers) {
-    if (modifiers.shift !== undefined && event.shiftKey !== modifiers.shift) {
-      return false;
-    }
-    if (modifiers.ctrl !== undefined && event.ctrlKey !== modifiers.ctrl) {
-      return false;
-    }
-    if (modifiers.alt !== undefined && event.altKey !== modifiers.alt) {
-      return false;
-    }
-    if (modifiers.meta !== undefined && event.metaKey !== modifiers.meta) {
-      return false;
-    }
-  } else {
-    if (event.shiftKey || event.ctrlKey || event.altKey || event.metaKey) {
-      return false;
-    }
-  }
-
-  return true;
-};
+): boolean =>
+  event.key.toLowerCase() === key.toLowerCase() &&
+  event.shiftKey === (modifiers?.shift ?? false) &&
+  event.ctrlKey === (modifiers?.ctrl ?? false) &&
+  event.altKey === (modifiers?.alt ?? false) &&
+  event.metaKey === (modifiers?.meta ?? false);
 
 export const shouldIgnoreEvent = (event: KeyboardEvent): boolean => {
   return isInputElement(event.target as Element);

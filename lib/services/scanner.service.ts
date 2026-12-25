@@ -1,3 +1,4 @@
+import { formatCoinPrice } from '@/lib/format-utils';
 import type { HyperliquidService } from './hyperliquid.service';
 import type { CandleData as FullCandleData, TimeInterval } from '@/types';
 import type {
@@ -875,7 +876,7 @@ export class ScannerService {
           ? (currentPrice > supportLevel! ? 'above' : 'at')
           : (currentPrice < resistanceLevel! ? 'below' : 'at');
 
-        const description = `Price crossing ${nearLevel} at ${levelPrice?.toFixed(2)} on ${timeframe} (${priceDirection}, ${distance.toFixed(2)}% away, ${touches} touches)`;
+        const description = `Price crossing ${nearLevel} at ${formatCoinPrice(symbol, levelPrice!)} on ${timeframe} (${priceDirection}, ${distance.toFixed(2)}% away, ${touches} touches)`;
 
         return {
           symbol,
@@ -924,7 +925,7 @@ export class ScannerService {
         const componentStr = Object.entries(evaluated.components)
           .map(([k, v]) => `${k}=${v.toFixed(2)}`)
           .join(' ');
-        const description = `Ascending triangle forming on ${timeframe} (score ${evaluated.score.toFixed(2)}, ceiling $${evaluated.ceiling.toFixed(4)}) — ${componentStr}`;
+        const description = `Ascending triangle forming on ${timeframe} (score ${evaluated.score.toFixed(2)}, ceiling $${formatCoinPrice(symbol, evaluated.ceiling)}) — ${componentStr}`;
 
         return {
           symbol,
@@ -974,7 +975,7 @@ export class ScannerService {
         const componentStr = Object.entries(evaluated.components)
           .map(([k, v]) => `${k}=${v.toFixed(2)}`)
           .join(' ');
-        const description = `Cup and handle forming on ${timeframe} (score ${evaluated.score.toFixed(2)}, resistance $${evaluated.resistance.toFixed(4)}) — ${componentStr}`;
+        const description = `Cup and handle forming on ${timeframe} (score ${evaluated.score.toFixed(2)}, resistance $${formatCoinPrice(symbol, evaluated.resistance)}) — ${componentStr}`;
 
         return {
           symbol,

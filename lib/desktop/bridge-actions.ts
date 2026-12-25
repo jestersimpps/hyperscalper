@@ -1,5 +1,5 @@
-import { useTradingStore } from '@/stores/useTradingStore';
-import { useSidebarPricesStore } from '@/stores/useSidebarPricesStore';
+import { getLiveMid, useTradingStore } from '@/stores/useTradingStore';
+import { marketExecutionPrice } from '@/lib/trading-utils';
 import type {
   BridgePlaceOrderParams,
   BridgeCancelOrderParams,
@@ -44,10 +44,11 @@ export async function placeOrder(
   if (!service) return bridgeError('NOT_AUTHENTICATED', 'HyperliquidService not initialized');
 
   try {
-    const metadata = await service.getMetadataCache(params.symbol);
+    const [metadata, refPrice] = await Promise.all([
+      service.getMetadataCache(params.symbol),
+      params.type === 'limit' ? params.price! : getLiveMid(service, params.symbol),
+    ]);
     if (service !== useTradingStore.getState().service) return bridgeError('NOT_AUTHENTICATED', 'Account changed');
-    const refPrice = resolveReferencePrice(params);
-    if (refPrice === null) return bridgeError('INVALID_ARGS', 'no reference price available');
 
     const notional = params.size * refPrice;
     if (notional > MAX_NOTIONAL_USD) {
@@ -60,8 +61,8 @@ export async function placeOrder(
     const formattedSize = service.formatSizeCached(params.size, metadata);
 
     if (params.type === 'market') {
-      const formattedPrice = service.formatPriceCached(refPrice, metadata);
       const isBuy = params.side === 'buy';
+      const formattedPrice = service.formatPriceCached(marketExecutionPrice(refPrice, isBuy), metadata);
       const response = isBuy
         ? await service.placeMarketBuy(params.symbol, formattedSize, formattedPrice, metadata, params.reduceOnly)
         : await service.placeMarketSell(params.symbol, formattedSize, formattedPrice, metadata, params.reduceOnly);
@@ -121,11 +122,6 @@ function validatePlaceOrder(params: BridgePlaceOrderParams): string | null {
   if (params.type === 'market' && params.tif && params.tif !== 'Ioc') return 'market orders require IOC';
   if (params.type === 'limit' && (!Number.isFinite(params.price) || params.price! <= 0)) return 'positive limit price required';
   return null;
-}
-
-function resolveReferencePrice(params: BridgePlaceOrderParams): number | null {
-  if (params.type === 'limit' && typeof params.price === 'number') return params.price;
-  return useSidebarPricesStore.getState().getPrice(params.symbol);
 }
 
 function extractOid(response: unknown): string | undefined {

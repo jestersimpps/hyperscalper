@@ -3,6 +3,7 @@
 import { useEffect } from 'react';
 import { useRouter, useParams } from 'next/navigation';
 import { useCredentials } from '@/lib/context/credentials-context';
+import { normalizeSymbol } from '@/lib/symbol-utils';
 import { setBridgeRuntime, getReadyState, getAccountState, getPositions, getOpenOrders, getLastPrice } from './bridge-getters';
 import { setBridgeActionRuntime, setSymbol, placeOrder, cancelOrder } from './bridge-actions';
 import type { BridgeMethodName } from './models/bridge-types';
@@ -34,7 +35,7 @@ export function DesktopBridge(): null {
           : null,
       getCurrentSymbol: () => {
         const symbol = params?.symbol;
-        return typeof symbol === 'string' ? symbol.toUpperCase() : null;
+        return typeof symbol === 'string' ? normalizeSymbol(symbol) : null;
       },
     });
 
@@ -42,7 +43,7 @@ export function DesktopBridge(): null {
       navigateToSymbol: (symbol: string) => {
         const address = credentials?.walletAddress ?? (params?.address as string | undefined);
         if (!address) return;
-        router.push(`/${address}/${symbol.toLowerCase()}`);
+        router.push(`/${address}/${normalizeSymbol(symbol)}`);
       },
     });
 
