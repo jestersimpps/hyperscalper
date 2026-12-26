@@ -15,6 +15,7 @@ import {
 } from 'chart.js';
 import { Line } from 'react-chartjs-2';
 import type { DailyPnlSummary } from '@/stores/useUserFillsStore';
+import { parseLocalDateKey } from '@/lib/time-utils';
 
 ChartJS.register(
   CategoryScale,
@@ -47,7 +48,7 @@ function MonthlyCumulativePnlChart({ dailySummaries }: MonthlyCumulativePnlChart
     let cumulative = 0;
 
     const formatDate = (dateString: string): string => {
-      const date = new Date(dateString);
+      const date = parseLocalDateKey(dateString);
       return date.toLocaleDateString('en-US', {
         month: 'short',
         day: 'numeric'

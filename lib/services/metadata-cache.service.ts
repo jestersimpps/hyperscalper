@@ -1,11 +1,12 @@
 import type { HyperliquidService } from './hyperliquid.service';
 
-const MAX_PRICE_DECIMALS_PERP = 6;
+export const MAX_PRICE_DECIMALS_PERP = 6;
 const MAX_PRICE_SIG_FIGS = 5;
 
 export interface SymbolMetadata {
   coinIndex: number;
   sizeDecimals: number;
+  maxLeverage: number;
   timestamp: number;
 }
 
@@ -56,6 +57,7 @@ export class MetadataCache {
     const metadata: SymbolMetadata = {
       coinIndex,
       sizeDecimals: meta.universe[coinIndex].szDecimals,
+      maxLeverage: meta.universe[coinIndex].maxLeverage,
       timestamp: Date.now()
     };
 

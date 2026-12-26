@@ -3,6 +3,7 @@
 import { memo, useMemo, useEffect } from 'react';
 import { useUserFillsStore } from '@/stores/useUserFillsStore';
 import { groupFillsByPosition } from '@/lib/trade-grouping-utils';
+import { toLocalDateKey } from '@/lib/time-utils';
 import type { DailyPnlSummary } from '@/stores/useUserFillsStore';
 import MiniPnlChart from '@/components/trades/MiniPnlChart';
 import MonthlyCumulativePnlChart from '@/components/trades/MonthlyCumulativePnlChart';
@@ -72,8 +73,7 @@ function MonthlyCalendarView({ onDayClick }: MonthlyCalendarViewProps) {
 
     for (let day = 1; day <= daysInMonth; day++) {
       const date = new Date(year, month, day);
-      const dateKey = date.toISOString().split('T')[0];
-      const summary = summaryMap.get(dateKey) || null;
+      const summary = summaryMap.get(toLocalDateKey(date)) || null;
       days.push({ date, summary });
     }
 

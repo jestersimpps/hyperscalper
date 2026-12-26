@@ -8,6 +8,7 @@ import { isEntryOrder, isExitOrder, isTpFor, isSlFor } from '@/lib/utils/order-c
 import { preview, cancelSelected } from '@/lib/services/order-lifecycle';
 import { useGlobalPollingStore } from './useGlobalPollingStore';
 import { mapHyperliquidOrder } from '@/lib/utils/order-mapper';
+import { marketExecutionPrice, stopExecutionPrice } from '@/lib/trading-utils';
 import type { OrderResponse } from '@nktkas/hyperliquid';
 import type { Order } from '@/models/Order';
 import toast from 'react-hot-toast';
@@ -22,7 +23,7 @@ const MIN_NOTIONAL = 10; // Hyperliquid minimum order value in USD
 // socket). Without the staleness check a frozen cache routes limit clicks
 // to TRIGGER MARKET. Throws if no source has a price.
 const MID_MAX_AGE_MS = 2000;
-const getLiveMid = async (service: HyperliquidService, symbol: string): Promise<number> => {
+export const getLiveMid = async (service: HyperliquidService, symbol: string): Promise<number> => {
   const { prices, lastUpdate } = useSidebarPricesStore.getState();
   const cached = prices[symbol] ?? 0;
   const fresh = cached > 0 && Date.now() - lastUpdate < MID_MAX_AGE_MS;
@@ -106,7 +107,9 @@ async function placeGroup(service: HyperliquidService, params: MarketOrderParams
       }
       const size = orders.reduce((sum, o) => sum + Number(o.s), 0);
       const exit = (p: string, tpsl: 'sl' | 'tp') => ({
-        a: meta.coinIndex, b: !buy, p, s: service.formatSizeCached(size, meta), r: true,
+        a: meta.coinIndex, b: !buy, r: true,
+        p: tpsl === 'sl' ? format(stopExecutionPrice(Number(p), !buy)) : p,
+        s: service.formatSizeCached(size, meta),
         t: { trigger: { triggerPx: p, isMarket: true, tpsl } },
       });
       sl.update({ price: Number(stopPrice), size });
@@ -131,7 +134,7 @@ async function placeGroup(service: HyperliquidService, params: MarketOrderParams
     }
 
     const { size, wasBumped } = service.ensureMinNotional(budget / currentPrice, currentPrice, meta, MIN_NOTIONAL);
-    const price = format(currentPrice * (1 + sign * 0.005));
+    const price = format(marketExecutionPrice(currentPrice, buy));
     assertCurrent(service);
     await service.setLeverage(symbol, leverage, meta);
     assertCurrent(service);
@@ -215,6 +218,7 @@ interface TradingStore {
   placeLimitOrderAtPrice: (params: LimitOrderAtPriceParams) => Promise<void>;
   placeExitOrderAtPrice: (params: ExitOrderAtPriceParams) => Promise<void>;
   closePosition: (params: ClosePositionParams) => Promise<void>;
+  closePositions: (symbols: string[]) => Promise<string[]>;
   moveStopLoss: (params: MoveStopLossParams) => Promise<void>;
   cancelEntryOrders: (symbol: string) => Promise<void>;
   cancelExitOrders: (symbol: string) => Promise<void>;
@@ -344,10 +348,7 @@ export const useTradingStore = create<TradingStore>((set, get) => ({
     const sizeToClose = percentage === 100 ? undefined : ((fullSize * percentage) / 100).toString();
 
     const isLong = parseFloat(position.position.szi) > 0;
-    const slippage = 0.005;
-    const closePrice = isLong
-      ? service.formatPriceCached(currentPrice * (1 - slippage), metadata)
-      : service.formatPriceCached(currentPrice * (1 + slippage), metadata);
+    const closePrice = service.formatPriceCached(marketExecutionPrice(currentPrice, !isLong), metadata);
 
     assertCurrent(service);
     const response = await service.closePosition({
@@ -360,6 +361,19 @@ export const useTradingStore = create<TradingStore>((set, get) => ({
     if (!status || !('filled' in status)) throw new Error('Close unconfirmed. Check position.');
     toast.success(Number(status.filled.totalSz) >= fullSize ? 'Position closed' : `Closed ${status.filled.totalSz} ${symbol}`);
   }),
+
+  closePositions: async symbols => {
+    const { service } = get();
+    const failed: string[] = [];
+    for (const symbol of symbols) {
+      if (get().service !== service) {
+        failed.push(symbol);
+        continue;
+      }
+      await get().closePosition({ symbol, percentage: 100 }).catch(() => failed.push(symbol));
+    }
+    return failed;
+  },
 
   moveStopLoss: ({ coin, percentage }) => execute(`moveStopLoss_${coin}`, async service => {
     const [positions, mid, meta, orders] = await Promise.all([

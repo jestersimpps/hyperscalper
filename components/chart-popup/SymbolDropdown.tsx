@@ -2,6 +2,7 @@
 
 import { useState, useMemo, useRef, useEffect } from 'react';
 import { useSymbolMetaStore } from '@/stores/useSymbolMetaStore';
+import { formatPrice } from '@/lib/format-utils';
 
 interface SymbolDropdownProps {
   currentSymbol: string;
@@ -25,7 +26,7 @@ export function SymbolDropdown({ currentSymbol, onSymbolChange, currentPrice, de
   const filteredSymbols = useMemo(() => {
     if (!searchQuery) return allSymbols;
     const query = searchQuery.toUpperCase();
-    return allSymbols.filter(symbol => symbol.includes(query));
+    return allSymbols.filter(symbol => symbol.toUpperCase().includes(query));
   }, [allSymbols, searchQuery]);
 
   useEffect(() => {
@@ -63,7 +64,7 @@ export function SymbolDropdown({ currentSymbol, onSymbolChange, currentPrice, de
         </span>
         {currentPrice && currentPrice > 0 && (
           <span className="text-primary-muted text-sm">
-            ${currentPrice.toFixed(decimals)}
+            ${formatPrice(currentPrice, decimals)}
           </span>
         )}
         <span className="text-primary text-xs ml-1">{isOpen ? '▲' : '▼'}</span>

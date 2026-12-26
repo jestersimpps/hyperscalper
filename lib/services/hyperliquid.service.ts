@@ -38,6 +38,25 @@ import type {
 } from './types';
 import { MetadataCache, metadataCache, type SymbolMetadata } from './metadata-cache.service';
 import { accountCache } from './account-cache.service';
+import { stopExecutionPrice } from '@/lib/trading-utils';
+
+const MAX_FILLS_PER_RESPONSE = 2000;
+
+const toUserFill = (fill: Fill): UserFill => ({
+  coin: fill.coin,
+  price: parseFloat(fill.px),
+  size: parseFloat(fill.sz),
+  side: fill.side === 'B' ? 'buy' : 'sell',
+  time: fill.time,
+  startPosition: parseFloat(fill.startPosition),
+  closedPnl: parseFloat(fill.closedPnl),
+  fee: parseFloat(fill.fee),
+  oid: fill.oid,
+  tid: fill.tid,
+  hash: fill.hash,
+  crossed: fill.crossed,
+  feeToken: fill.feeToken
+});
 
 export class HyperliquidService implements IHyperliquidService {
   public publicClient: PublicClient;
@@ -233,7 +252,8 @@ export class HyperliquidService implements IHyperliquidService {
       modifies: [{
         oid,
         order: {
-          a: metadata.coinIndex, b: isBuy, p: triggerPrice, s: size, r: true,
+          a: metadata.coinIndex, b: isBuy, s: size, r: true,
+          p: this.formatPriceCached(stopExecutionPrice(parseFloat(triggerPrice), isBuy), metadata),
           t: { trigger: { triggerPx: triggerPrice, isMarket: true, tpsl: 'sl' } },
         },
       }],
@@ -246,14 +266,16 @@ export class HyperliquidService implements IHyperliquidService {
       throw new Error('Metadata is a required parameter');
     }
 
-    const triggerPrice = this.formatPriceCached(parseFloat(params.triggerPrice), metadata);
+    const triggerPriceNum = parseFloat(params.triggerPrice);
+    const triggerPrice = this.formatPriceCached(triggerPriceNum, metadata);
+    const executionPrice = this.formatPriceCached(stopExecutionPrice(triggerPriceNum, params.isBuy), metadata);
     const size = this.formatSizeCached(parseFloat(params.size), metadata);
 
     return await this.walletClient!.order({
       orders: [{
         a: metadata.coinIndex,
         b: params.isBuy,
-        p: triggerPrice,
+        p: executionPrice,
         s: size,
         r: true,
         t: {
@@ -303,16 +325,8 @@ export class HyperliquidService implements IHyperliquidService {
     }
 
     const triggerPriceNum = parseFloat(params.triggerPrice);
-    // Market-at-trigger: when fired, fills at the book price. `p` is HL's
-    // required worst-case execution cap, not extra slippage you pay. Wide cap
-    // (10%) keeps the order from being rejected if price gapped past trigger.
-    const SLIPPAGE_CAP = 0.10;
-    const executionPriceNum = params.isBuy
-      ? triggerPriceNum * (1 + SLIPPAGE_CAP)
-      : triggerPriceNum * (1 - SLIPPAGE_CAP);
-
     const triggerPrice = this.formatPriceCached(triggerPriceNum, metadata);
-    const executionPrice = this.formatPriceCached(executionPriceNum, metadata);
+    const executionPrice = this.formatPriceCached(stopExecutionPrice(triggerPriceNum, params.isBuy), metadata);
     const size = this.formatSizeCached(parseFloat(params.size), metadata);
 
     return await this.walletClient!.order({
@@ -435,31 +449,30 @@ export class HyperliquidService implements IHyperliquidService {
       throw new Error('No wallet address available');
     }
 
-    try {
-      const fills = await this.publicClient.userFillsByTime({
+    const fills: Fill[] = [];
+    let pageStart = startTime;
+    while (true) {
+      const page = await this.publicClient.userFillsByTime({
         user: address,
-        startTime,
+        startTime: pageStart,
         endTime: endTime || undefined
       });
+      if (page.length < MAX_FILLS_PER_RESPONSE) return [...fills, ...page].map(toUserFill);
 
-      return fills.map((fill: Fill): UserFill => ({
-        coin: fill.coin,
-        price: parseFloat(fill.px),
-        size: parseFloat(fill.sz),
-        side: fill.side === 'B' ? 'buy' : 'sell',
-        time: fill.time,
-        startPosition: parseFloat(fill.startPosition),
-        closedPnl: parseFloat(fill.closedPnl),
-        fee: parseFloat(fill.fee),
-        oid: fill.oid,
-        tid: fill.tid,
-        hash: fill.hash,
-        crossed: fill.crossed,
-        feeToken: fill.feeToken
-      }));
-    } catch {
-      return [];
+      // The cutoff can split a millisecond, so the next page starts by fetching the last one again.
+      const nextStart = Math.max(page[page.length - 1].time, pageStart + 1);
+      fills.push(...page.filter(fill => fill.time < nextStart));
+      pageStart = nextStart;
     }
+  }
+
+  async getLatestUserFills(user?: string): Promise<UserFill[]> {
+    const address = (user || this.userAddress) as `0x${string}`;
+    if (!address) {
+      throw new Error('No wallet address available');
+    }
+    const newestFirst = await this.publicClient.userFills({ user: address });
+    return newestFirst.map(toUserFill).reverse();
   }
 
   async cancelOrder(coin: string, orderId: number, metadata: SymbolMetadata): Promise<CancelResponse> {
@@ -574,13 +587,15 @@ export class HyperliquidService implements IHyperliquidService {
     }
     // Skip the signed updateLeverage HTTP call when the value is already set.
     // Saves ~80-200ms per order and halves request volume on rapid clicking.
+    const allowed = Math.min(leverage, metadata.maxLeverage);
     const cached = this.leverageCache.get(coin);
-    if (cached?.leverage === leverage && cached.isCross === isCross) return null;
+    if (cached?.leverage === allowed && cached.isCross === isCross) return null;
     this.leverageCache.delete(coin);
     const result = await this.walletClient!.updateLeverage({
-      asset: metadata.coinIndex, isCross, leverage,
+      asset: metadata.coinIndex, isCross, leverage: allowed,
     });
-    this.leverageCache.set(coin, { leverage, isCross });
+    this.leverageCache.set(coin, { leverage: allowed, isCross });
+    if (allowed < leverage) toast(`${coin} allows at most ${allowed}x, using ${allowed}x instead of ${leverage}x`);
     return result;
   }
 

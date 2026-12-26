@@ -1,6 +1,7 @@
 import MultiChartView from '@/components/multi-chart/MultiChartView';
 import type { Metadata } from 'next';
 import { symbolStaticParams } from '@/lib/static-params';
+import { normalizeSymbol } from '@/lib/symbol-utils';
 
 interface MultiChartPageProps {
   params: Promise<{
@@ -15,16 +16,16 @@ export function generateStaticParams(): Array<{ address: string; symbol: string 
 
 export async function generateMetadata({ params }: MultiChartPageProps): Promise<Metadata> {
   const { symbol } = await params;
-  const upperSymbol = symbol.toUpperCase();
+  const coin = normalizeSymbol(symbol);
 
   return {
-    title: `${upperSymbol} Multi-Chart | Hyperscalper`,
-    description: `${upperSymbol} multi-timeframe analysis with synchronized charts`,
+    title: `${coin} Multi-Chart | Hyperscalper`,
+    description: `${coin} multi-timeframe analysis with synchronized charts`,
   };
 }
 
 export default async function MultiChartPage({ params }: MultiChartPageProps) {
   const { symbol } = await params;
 
-  return <MultiChartView coin={symbol} />;
+  return <MultiChartView coin={normalizeSymbol(symbol)} />;
 }

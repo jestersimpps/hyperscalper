@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import { HyperliquidService } from '@/lib/services/hyperliquid.service';
+import { MAX_PRICE_DECIMALS_PERP } from '@/lib/services/metadata-cache.service';
 
 export interface SymbolMeta {
   name: string;
@@ -63,14 +64,11 @@ export const useSymbolMetaStore = create<SymbolMetaStore>((set, get) => ({
 
   getDecimals: (symbol: string) => {
     const { metadata } = get();
-    const symbolMeta = metadata[symbol];
-    const sizeDecimals = symbolMeta?.szDecimals ?? DEFAULT_SIZE_DECIMALS;
-
-    const priceDecimals = sizeDecimals === 0 ? 6 : Math.max(sizeDecimals, 2);
+    const sizeDecimals = metadata[symbol]?.szDecimals;
 
     return {
-      price: priceDecimals,
-      size: sizeDecimals,
+      price: MAX_PRICE_DECIMALS_PERP - (sizeDecimals ?? 0),
+      size: sizeDecimals ?? DEFAULT_SIZE_DECIMALS,
     };
   },
 }));

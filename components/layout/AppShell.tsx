@@ -2,6 +2,7 @@
 
 import { ReactNode, useMemo, useCallback } from 'react';
 import { usePathname, useRouter } from 'next/navigation';
+import { useShallow } from 'zustand/react/shallow';
 import RightTradingPanel from '@/components/symbol/RightTradingPanel';
 import OpenOrdersList from '@/components/orders/OpenOrdersList';
 import Sidepanel from '@/components/layout/Sidepanel';
@@ -20,8 +21,11 @@ import { useSettingsStore } from '@/stores/useSettingsStore';
 import { useCandleStore } from '@/stores/useCandleStore';
 import { useTradingStore } from '@/stores/useTradingStore';
 import { useAddressFromUrl } from '@/lib/hooks/use-address-from-url';
+import { useIsDesktop } from '@/hooks/useIsDesktop';
+import { useKeyboardShortcuts } from '@/hooks/useKeyboardShortcuts';
 import { calculateAverageCandleHeight } from '@/lib/trading-utils';
 import { playNotificationSound } from '@/lib/sound-utils';
+import type { KeyBinding } from '@/lib/keyboard-utils';
 import type { CandleData } from '@/types';
 
 const EMPTY_CANDLES: CandleData[] = [];
@@ -44,14 +48,17 @@ export default function AppShell({ selectedSymbol, children }: AppShellProps) {
   const confirmed = useOrderStore(state => state.orders[coin]);
   const optimistic = useOrderStore(state => state.optimisticOrders[coin]);
   const orders = useMemo(() => [...(confirmed ?? []), ...(optimistic ?? [])], [confirmed, optimistic]);
-  const getDecimals = useSymbolMetaStore((state) => state.getDecimals);
-  const decimals = useMemo(() => getDecimals(coin), [getDecimals, coin]);
+  const decimals = useSymbolMetaStore(useShallow((state) => state.getDecimals(coin)));
   const orderSettings = useSettingsStore((state) => state.settings.orders);
   const scannerEnabled = useSettingsStore((state) => state.settings.scanner.enabled);
   const invertedMode = useSettingsStore((state) => state.settings.chart.invertedMode);
   const chartInterval = useSettingsStore((state) => state.settings.chart.defaultInterval);
   const togglePanel = useSettingsStore((state) => state.togglePanel);
+  const isPanelOpen = useSettingsStore((state) => state.isPanelOpen);
   const mobileActiveTab = useSettingsStore((state) => state.mobileActiveTab);
+  const isDesktop = useIsDesktop();
+  // Children bind global hotkeys and feed the candle store, so exactly one copy must be mounted.
+  const showMobileChart = !isDesktop && mobileActiveTab === 'chart';
 
   const candleKey = `${coin}-${chartInterval}`;
   const candles = useCandleStore((state) => state.candles[candleKey] ?? EMPTY_CANDLES);
@@ -62,6 +69,7 @@ export default function AppShell({ selectedSymbol, children }: AppShellProps) {
   const bigLong = useTradingStore((state) => state.bigLong);
   const bigShort = useTradingStore((state) => state.bigShort);
   const closePosition = useTradingStore((state) => state.closePosition);
+  const closePositions = useTradingStore((state) => state.closePositions);
   const cancelEntryOrders = useTradingStore((state) => state.cancelEntryOrders);
   const cancelExitOrders = useTradingStore((state) => state.cancelExitOrders);
   const cancelTPOrders = useTradingStore((state) => state.cancelTPOrders);
@@ -245,15 +253,17 @@ export default function AppShell({ selectedSymbol, children }: AppShellProps) {
   }, [coin, closePosition]);
 
   const handleCloseAllPositions = useCallback(async () => {
-    try {
-      const positionsToClose = Object.entries(allPositions).filter(([, pos]) => pos && pos.size > 0);
-      for (const [symbol] of positionsToClose) {
-        await closePosition({ symbol, percentage: 100 });
-      }
-    } catch (error) {
-      alert(`Error closing all positions: ${error instanceof Error ? error.message : 'Unknown error'}`);
-    }
-  }, [allPositions, closePosition]);
+    const symbols = Object.entries(allPositions)
+      .filter(([, pos]) => pos && pos.size > 0)
+      .map(([symbol]) => symbol);
+    const failed = await closePositions(symbols);
+    if (failed.length > 0) alert(`Close not confirmed, check these positions: ${failed.join(', ')}`);
+  }, [allPositions, closePositions]);
+
+  const keyBindings = useMemo<KeyBinding[]>(() => [
+    { key: 'e', modifiers: { shift: true }, action: handleCloseAllPositions, description: 'Emergency Close All' },
+  ], [handleCloseAllPositions]);
+  useKeyboardShortcuts(keyBindings, !isPanelOpen);
 
   const handleCancelEntryOrders = useCallback(async () => {
     try {
@@ -362,7 +372,7 @@ export default function AppShell({ selectedSymbol, children }: AppShellProps) {
 
           {/* Center Content */}
           <main className="flex-1 h-full overflow-hidden">
-            {children}
+            {!showMobileChart && children}
           </main>
 
           {/* Right Trading Panel */}
@@ -407,7 +417,7 @@ export default function AppShell({ selectedSymbol, children }: AppShellProps) {
             </div>
           )}
 
-          {mobileActiveTab === 'chart' && (
+          {showMobileChart && (
             <main className="flex-1 h-full overflow-hidden w-full pb-14">
               {children}
             </main>

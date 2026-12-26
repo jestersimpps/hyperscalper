@@ -2,6 +2,7 @@ import { create } from 'zustand';
 import type { UserFill } from '@/types';
 import type { HyperliquidService } from '@/lib/services/hyperliquid.service';
 import { groupFillsByPosition } from '@/lib/trade-grouping-utils';
+import { toLocalDateKey } from '@/lib/time-utils';
 
 export interface DailyPnlSummary {
   date: string;
@@ -90,8 +91,7 @@ const calculateDailySummaries = (fills: UserFill[]): DailyPnlSummary[] => {
   const fillsByDate = new Map<string, UserFill[]>();
 
   fills.forEach(fill => {
-    const fillDate = new Date(fill.time);
-    const dateKey = fillDate.toISOString().split('T')[0];
+    const dateKey = toLocalDateKey(new Date(fill.time));
 
     if (!fillsByDate.has(dateKey)) {
       fillsByDate.set(dateKey, []);
@@ -244,14 +244,14 @@ export const useUserFillsStore = create<UserFillsStore>((set, get) => ({
     try {
       const { startTime, endTime } = getDateTimestamps(selectedDate);
       const fills = await service.getUserFillsByTime(startTime, endTime);
-      if (get().service !== service) return;
+      if (get().service !== service || get().selectedDate !== selectedDate) return;
 
       set({
         fills: fills.sort((a, b) => b.time - a.time),
         loading: false
       });
     } catch (error) {
-      if (get().service !== service) return;
+      if (get().service !== service || get().selectedDate !== selectedDate) return;
       set({
         error: error instanceof Error ? error.message : 'Failed to fetch fills',
         loading: false
@@ -289,7 +289,7 @@ export const useUserFillsStore = create<UserFillsStore>((set, get) => ({
     try {
       const { startTime, endTime } = getMonthTimestamps(selectedMonth);
       const fills = await service.getUserFillsByTime(startTime, endTime);
-      if (get().service !== service) return;
+      if (get().service !== service || get().selectedMonth !== selectedMonth) return;
 
       const summaries = calculateDailySummaries(fills);
 
@@ -299,7 +299,7 @@ export const useUserFillsStore = create<UserFillsStore>((set, get) => ({
         loading: false
       });
     } catch (error) {
-      if (get().service !== service) return;
+      if (get().service !== service || get().selectedMonth !== selectedMonth) return;
       set({
         error: error instanceof Error ? error.message : 'Failed to fetch month fills',
         loading: false
@@ -309,16 +309,12 @@ export const useUserFillsStore = create<UserFillsStore>((set, get) => ({
 
   goToPreviousMonth: () => {
     const { selectedMonth } = get();
-    const previousMonth = new Date(selectedMonth);
-    previousMonth.setMonth(previousMonth.getMonth() - 1);
-    set({ selectedMonth: previousMonth });
+    set({ selectedMonth: new Date(selectedMonth.getFullYear(), selectedMonth.getMonth() - 1, 1) });
   },
 
   goToNextMonth: () => {
     const { selectedMonth } = get();
-    const nextMonth = new Date(selectedMonth);
-    nextMonth.setMonth(nextMonth.getMonth() + 1);
-    set({ selectedMonth: nextMonth });
+    set({ selectedMonth: new Date(selectedMonth.getFullYear(), selectedMonth.getMonth() + 1, 1) });
   },
 
   goToThisMonth: () => {

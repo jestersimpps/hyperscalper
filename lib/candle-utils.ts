@@ -38,3 +38,13 @@ export function invertCandles<T extends { time: number; open: number; high: numb
     close: 2 * referencePrice - candle.close,
   }));
 }
+
+// True when `next` only changes or appends the newest candle, so a drawn series can be updated in place.
+// Unchanged candles keep their identity in the store.
+export function isLatestCandleUpdate<T extends { time: number }>(drawn: T[], next: T[]): boolean {
+  const drawnLast = drawn.at(-1);
+  const nextLast = next.at(-1);
+  if (!drawnLast || !nextLast || nextLast.time < drawnLast.time) return false;
+  const appended = nextLast.time > drawnLast.time ? 1 : 0;
+  return next.length <= drawn.length + appended && next.at(-2) === drawn.at(appended - 2);
+}

@@ -1,6 +1,7 @@
 'use client';
 
 import { memo, useState } from 'react';
+import { formatCoinPrice } from '@/lib/format-utils';
 import type { PositionGroup } from '@/lib/trade-grouping-utils';
 
 interface TradeRowProps {
@@ -18,10 +19,6 @@ function TradeRow({ group }: TradeRowProps) {
       second: '2-digit',
       hour12: false
     });
-  };
-
-  const formatPrice = (price: number): string => {
-    return price.toFixed(price < 1 ? 4 : 2);
   };
 
   const formatSize = (size: number): string => {
@@ -46,7 +43,7 @@ function TradeRow({ group }: TradeRowProps) {
           <div className="flex items-center gap-4">
             <div className="text-right">
               <div className="text-primary-muted">AVG ENTRY</div>
-              <div className="text-primary">{formatPrice(group.averageEntry)}</div>
+              <div className="text-primary">{formatCoinPrice(group.coin, group.averageEntry)}</div>
             </div>
             <div className="text-right">
               <div className="text-primary-muted">QTY</div>
@@ -75,7 +72,7 @@ function TradeRow({ group }: TradeRowProps) {
                   <span className={`w-12 ${fill.side === 'buy' ? 'text-bullish' : 'text-bearish'}`}>
                     {fill.side.toUpperCase()}
                   </span>
-                  <span className="w-20 text-primary">{formatPrice(fill.price)}</span>
+                  <span className="w-20 text-primary">{formatCoinPrice(fill.coin, fill.price)}</span>
                   <span className="w-16 text-primary">{formatSize(fill.size)}</span>
                 </div>
                 <div className="flex items-center gap-3">

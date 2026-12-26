@@ -10,13 +10,13 @@ import { calculateEMA, calculateEMAMemoized, calculateStochastic, calculateStoch
 import { getWebSocketService, resetWebSocketNetwork } from '@/lib/websocket/websocket-singleton';
 
 const sdk = vi.hoisted(() => ({
-  candle: vi.fn(), close: vi.fn(async () => {}), urls: [] as string[],
+  candle: vi.fn(), close: vi.fn(async () => {}), urls: [] as string[], sockets: [] as EventTarget[],
 }));
 vi.mock('@nktkas/hyperliquid', () => ({
   WebSocketTransport: class {
     socket = new EventTarget();
     close = sdk.close;
-    constructor({ url }: { url: string }) { sdk.urls.push(url); }
+    constructor({ url }: { url: string }) { sdk.urls.push(url); sdk.sockets.push(this.socket); }
   },
   EventClient: class { candle = sdk.candle; },
 }));
@@ -130,6 +130,26 @@ it('shares subscriptions and cancels startup on immediate unmount', async () => 
   store.unsubscribeFromCandles('BTC', '1m');
   await Promise.resolve();
   expect(unsubscribe).toHaveBeenCalledOnce();
+});
+
+it('restores only the streams that are still wanted after a reconnect', async () => {
+  sdk.candle.mockResolvedValue({ unsubscribe: vi.fn() });
+  const { service } = getWebSocketService();
+  const onCandle = vi.fn();
+  service.subscribeToCandles({ coin: 'BTC', interval: '1m' }, onCandle);
+  const dropped = service.subscribeToCandles({ coin: 'ETH', interval: '1m' }, vi.fn());
+  await Promise.resolve();
+  const socket = sdk.sockets.at(-1)!;
+  socket.dispatchEvent(new Event('open'));
+  expect(sdk.candle).toHaveBeenCalledTimes(2);
+
+  socket.dispatchEvent(new Event('close'));
+  service.unsubscribe(dropped);
+  socket.dispatchEvent(new Event('open'));
+  expect(sdk.candle).toHaveBeenCalledTimes(3);
+  expect(sdk.candle.mock.lastCall![0]).toEqual({ coin: 'BTC', interval: '1m' });
+  sdk.candle.mock.lastCall![1]({ t: 1, o: '1', h: '1', l: '1', c: '1', v: '1' });
+  expect(onCandle).toHaveBeenCalledOnce();
 });
 
 it('recreates streams on the selected network', async () => {

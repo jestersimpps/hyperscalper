@@ -16,7 +16,7 @@ import { useKeyboardShortcuts } from '@/hooks/useKeyboardShortcuts';
 import { KeyBinding } from '@/lib/keyboard-utils';
 import { useSettingsStore } from '@/stores/useSettingsStore';
 import { calculateAverageCandleHeight } from '@/lib/trading-utils';
-import { getCandleTimeWindow } from '@/lib/time-utils';
+import { getCandleTimeWindow, INTERVAL_TO_MS } from '@/lib/time-utils';
 import { DEFAULT_CANDLE_COUNT } from '@/lib/constants';
 import type { TimeInterval } from '@/types';
 
@@ -83,6 +83,7 @@ function SymbolView({ coin }: SymbolViewProps) {
   const bigLong = useTradingStore((state) => state.bigLong);
   const bigShort = useTradingStore((state) => state.bigShort);
   const closePosition = useTradingStore((state) => state.closePosition);
+  const closePositions = useTradingStore((state) => state.closePositions);
   const moveStopLoss = useTradingStore((state) => state.moveStopLoss);
 
   useEffect(() => {
@@ -375,14 +376,9 @@ function SymbolView({ coin }: SymbolViewProps) {
     const totalProfit = profitablePositions.reduce((sum, pos) => sum + pos.pnl, 0);
     if (!confirm(`Close ${profitablePositions.length} profitable positions? (Total: +$${totalProfit.toFixed(2)})`)) return;
 
-    try {
-      for (const pos of profitablePositions) {
-        await closePosition({ symbol: pos.symbol, percentage: 100 });
-      }
-    } catch {
-      // Error closing profitable positions
-    }
-  }, [closePosition]);
+    const failed = await closePositions(profitablePositions.map((pos) => pos.symbol));
+    if (failed.length > 0) alert(`Close not confirmed, check these positions: ${failed.join(', ')}`);
+  }, [closePositions]);
 
   const handleMoveSL25 = useCallback(async () => {
     try {
@@ -443,13 +439,13 @@ function SymbolView({ coin }: SymbolViewProps) {
   const handleAutoZoom = useCallback(() => {
     try {
       if (chartRef.current && chartRef.current.timeScale) {
-        const candleKey = `${coin}-1m`;
+        const candleKey = `${coin}-${chartInterval}`;
         const candles = useCandleStore.getState().candles[candleKey] || [];
 
         if (candles.length >= 2) {
           const fromTime = candles[0].time / 1000;
           const toTime = candles[candles.length - 1].time / 1000;
-          const rightPadding = 10 * 60; // 10 candles worth of time (10 minutes)
+          const rightPadding = 10 * INTERVAL_TO_MS[chartInterval] / 1000;
 
           chartRef.current.timeScale().setVisibleRange({
             from: fromTime as Time,
@@ -463,19 +459,19 @@ function SymbolView({ coin }: SymbolViewProps) {
     } catch (error) {
       console.error('[SymbolView] Error applying auto zoom:', error);
     }
-  }, [coin]);
+  }, [coin, chartInterval]);
 
   const handleZoomTo50 = useCallback(() => {
     try {
       if (chartRef.current && chartRef.current.timeScale) {
-        const candleKey = `${coin}-1m`;
+        const candleKey = `${coin}-${chartInterval}`;
         const candles = useCandleStore.getState().candles[candleKey] || [];
         if (candles.length >= 2) {
           const endIndex = candles.length - 1;
           const startIndex = Math.max(0, endIndex - 49);
           const fromTime = candles[startIndex].time / 1000;
           const toTime = candles[endIndex].time / 1000;
-          const rightPadding = 10 * 60; // 10 candles worth of time (10 minutes)
+          const rightPadding = 10 * INTERVAL_TO_MS[chartInterval] / 1000;
 
           chartRef.current.timeScale().setVisibleRange({
             from: fromTime as Time,
@@ -487,7 +483,7 @@ function SymbolView({ coin }: SymbolViewProps) {
     } catch (error) {
       console.error('[SymbolView] Error zooming to 50 candles:', error);
     }
-  }, [coin]);
+  }, [coin, chartInterval]);
 
   const keyBindings: KeyBinding[] = [
     { key: 'q', action: handleBuyCloud, description: 'Buy Cloud' },
@@ -602,7 +598,7 @@ onChartClick={async (data) => {
                         resetCrosshair();
                       } else {
                         // Handle entry order types
-                        const isBuy = type.includes('long');
+                        const isBuy = type.includes('long') !== invertedMode;
                         const isCloud = type.includes('cloud');
                         const isBig = type.includes('big');
 

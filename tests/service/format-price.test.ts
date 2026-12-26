@@ -4,6 +4,7 @@ import { metadataCache, type SymbolMetadata } from '@/lib/services/metadata-cach
 const meta = (sizeDecimals: number): SymbolMetadata => ({
   coinIndex: 0,
   sizeDecimals,
+  maxLeverage: 50,
   timestamp: 0,
 });
 

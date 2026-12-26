@@ -13,6 +13,21 @@ export interface PositionGroup {
   totalFees: number;
 }
 
+const signedSize = (fill: UserFill): number => (fill.side === 'buy' ? fill.size : -fill.size);
+
+// A fill that flips a position closes one trade and opens the next.
+const splitReversal = (fill: UserFill): UserFill[] => {
+  const endPosition = fill.startPosition + signedSize(fill);
+  if (fill.startPosition * endPosition >= 0) return [fill];
+
+  const closedSize = Math.abs(fill.startPosition);
+  const closingFee = (fill.fee * closedSize) / fill.size;
+  return [
+    { ...fill, size: closedSize, fee: closingFee },
+    { ...fill, size: Math.abs(endPosition), fee: fill.fee - closingFee, startPosition: 0, closedPnl: 0 },
+  ];
+};
+
 export const groupFillsByPosition = (fills: UserFill[]): PositionGroup[] => {
   if (fills.length === 0) return [];
 
@@ -28,28 +43,14 @@ export const groupFillsByPosition = (fills: UserFill[]): PositionGroup[] => {
   });
 
   Object.entries(fillsBySymbol).forEach(([coin, coinFills]) => {
-    let currentPosition = 0;
     let currentFills: UserFill[] = [];
 
-    coinFills.forEach((fill) => {
-      const previousPosition = currentPosition;
-      const fillSize = fill.side === 'buy' ? fill.size : -fill.size;
-      currentPosition = fill.startPosition + fillSize;
-
-      const isClosing = currentPosition === 0 && previousPosition !== 0;
-      const isReversing = previousPosition !== 0 && currentPosition !== 0 &&
-                          Math.sign(previousPosition) !== Math.sign(currentPosition);
-
+    coinFills.flatMap(splitReversal).forEach((fill) => {
       currentFills.push(fill);
 
-      if (isClosing) {
-        const group = createPositionGroup(coin, currentFills);
-        groups.push(group);
+      if (fill.startPosition + signedSize(fill) === 0) {
+        groups.push(createPositionGroup(coin, currentFills));
         currentFills = [];
-      } else if (isReversing) {
-        const group = createPositionGroup(coin, currentFills.slice(0, -1));
-        groups.push(group);
-        currentFills = [fill];
       }
     });
 
@@ -70,10 +71,13 @@ const createPositionGroup = (coin: string, fills: UserFill[]): PositionGroup => 
   const firstFill = fills[0];
   const lastFill = fills[fills.length - 1];
 
-  const side = firstFill.side === 'buy' ? 'long' : 'short';
+  // Positions opened before the first fill already have a size, and may only be closed here.
+  const carriedPosition = firstFill.startPosition;
+  const side = (carriedPosition || signedSize(firstFill)) > 0 ? 'long' : 'short';
 
   let totalWeightedPrice = 0;
-  let totalQuantity = 0;
+  let entryQuantity = 0;
+  let carriedEntryPrice: number | null = null;
   let totalPnl = 0;
   let totalFees = 0;
 
@@ -83,24 +87,27 @@ const createPositionGroup = (coin: string, fills: UserFill[]): PositionGroup => 
 
     if (isEntry) {
       totalWeightedPrice += fill.price * fill.size;
-      totalQuantity += fill.size;
+      entryQuantity += fill.size;
+    } else if (carriedPosition !== 0 && carriedEntryPrice === null) {
+      const pnlPerUnit = fill.closedPnl / fill.size;
+      carriedEntryPrice = side === 'long' ? fill.price - pnlPerUnit : fill.price + pnlPerUnit;
     }
 
     totalPnl += fill.closedPnl;
     totalFees += fill.fee;
   });
 
-  const averageEntry = totalQuantity > 0 ? totalWeightedPrice / totalQuantity : firstFill.price;
+  const averageEntry = carriedEntryPrice ?? (entryQuantity > 0 ? totalWeightedPrice / entryQuantity : firstFill.price);
 
   return {
-    id: `${coin}-${firstFill.time}-${lastFill.time}`,
+    id: `${coin}-${side}-${firstFill.time}-${lastFill.time}`,
     coin,
     side,
     fills,
     entryTime: firstFill.time,
     exitTime: lastFill.time,
     averageEntry,
-    totalQuantity,
+    totalQuantity: Math.abs(carriedPosition) + entryQuantity,
     totalPnl,
     totalFees
   };

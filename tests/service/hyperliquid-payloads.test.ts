@@ -9,6 +9,7 @@ const WALLET = '0xf39Fd6e51aad88F6F4ce6aB8827279cfFFb92266';
 const METADATA: SymbolMetadata = {
   coinIndex: 5,
   sizeDecimals: 3,
+  maxLeverage: 50,
   timestamp: Date.now(),
 };
 
@@ -96,7 +97,7 @@ describe('HyperliquidService — wire payloads', () => {
   });
 
   describe('placeStopLoss', () => {
-    it('builds a reduce-only sl trigger order', async () => {
+    it('builds a reduce-only sl trigger order that may fill 10% past the trigger', async () => {
       await svc.placeStopLoss(
         { coin: 'ETH', triggerPrice: '95.00', size: '1.000', isBuy: false },
         METADATA,
@@ -107,7 +108,7 @@ describe('HyperliquidService — wire payloads', () => {
       expect(payload.orders[0]).toEqual({
         a: 5,
         b: false,
-        p: '95.000',
+        p: '85.500',
         s: '1.000',
         r: true, // reduce-only
         t: { trigger: { triggerPx: '95.000', isMarket: true, tpsl: 'sl' } },

@@ -3,6 +3,7 @@
 import { memo } from 'react';
 import { useRouter } from 'next/navigation';
 import MiniPriceChart from '@/components/scanner/MiniPriceChart';
+import { formatCoinPrice } from '@/lib/format-utils';
 import {
   getInvertedColorClass,
   getInvertedArrow,
@@ -114,9 +115,9 @@ const ScannerResultItem = ({
                   <span
                     key="sr"
                     className={`${srBg} text-bg-primary px-1.5 py-0.5 rounded font-bold text-center truncate`}
-                    title={`${displaySrType === 'support' ? 'Support' : 'Resistance'} level at $${signals.srPrice?.toFixed(2)}: ${signals.srDistance?.toFixed(2)}% away, ${signals.srTouches} touches`}
+                    title={`${displaySrType === 'support' ? 'Support' : 'Resistance'} level at $${formatCoinPrice(symbol, signals.srPrice ?? 0)}: ${signals.srDistance?.toFixed(2)}% away, ${signals.srTouches} touches`}
                   >
-                    {displayLabel} ${signals.srPrice?.toFixed(2)} {signals.srDistance?.toFixed(1)}% ({signals.srTouches})
+                    {displayLabel} ${formatCoinPrice(symbol, signals.srPrice ?? 0)} {signals.srDistance?.toFixed(1)}% ({signals.srTouches})
                   </span>
                 );
               }
@@ -125,7 +126,7 @@ const ScannerResultItem = ({
                   <span
                     key="tri"
                     className={badgeClass}
-                    title={`Ascending triangle forming — ceiling $${signals.triCeiling?.toFixed(4)} (score ${signals.triScore?.toFixed(2)})`}
+                    title={`Ascending triangle forming — ceiling $${formatCoinPrice(symbol, signals.triCeiling ?? 0)} (score ${signals.triScore?.toFixed(2)})`}
                   >
                     TRI {signals.triScore?.toFixed(2)}
                   </span>
@@ -136,7 +137,7 @@ const ScannerResultItem = ({
                   <span
                     key="cup"
                     className={badgeClass}
-                    title={`Cup and handle forming — resistance $${signals.cupResistance?.toFixed(4)} (score ${signals.cupScore?.toFixed(2)})`}
+                    title={`Cup and handle forming — resistance $${formatCoinPrice(symbol, signals.cupResistance ?? 0)} (score ${signals.cupScore?.toFixed(2)})`}
                   >
                     CUP {signals.cupScore?.toFixed(2)}
                   </span>

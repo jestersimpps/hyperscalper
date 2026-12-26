@@ -8,6 +8,9 @@ export const formatPrice = (value: number, decimals: number): string => {
   return parseFloat(value.toFixed(decimals)).toString();
 };
 
+export const formatCoinPrice = (coin: string, price: number): string =>
+  formatPrice(price, useSymbolMetaStore.getState().getDecimals(coin).price);
+
 export const formatSize = (value: number, decimals: number): string => {
   return value.toFixed(decimals);
 };

@@ -19,3 +19,12 @@ export function getCandleTimeWindow(interval: TimeInterval, candleCount: number 
 export function getStandardTimeWindow(): { startTime: number; endTime: number } {
   return getCandleTimeWindow('1m', STANDARD_CANDLES);
 }
+
+export function toLocalDateKey(date: Date): string {
+  const pad = (value: number): string => String(value).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+}
+
+export function parseLocalDateKey(key: string): Date {
+  return new Date(`${key}T00:00:00`);
+}

@@ -34,7 +34,7 @@ function wireService() {
   const service = new HyperliquidService(null, 'test', true);
   const wallet = { order: vi.fn().mockResolvedValue(resting), updateLeverage: vi.fn().mockResolvedValue({ status: 'ok' }) };
   (service as any).walletClient = wallet;
-  vi.spyOn(service, 'getMetadataCache').mockResolvedValue({ coinIndex: 0, sizeDecimals: 3, timestamp: 0 });
+  vi.spyOn(service, 'getMetadataCache').mockResolvedValue({ coinIndex: 0, sizeDecimals: 3, maxLeverage: 50, timestamp: 0 });
   vi.spyOn(service, 'getAccountBalanceCached').mockResolvedValue({ accountValue: '1000', withdrawable: '1000', marginUsed: '0' });
   trades.getState().setService(service);
   prices.setState({ prices: { BTC: 100 }, lastUpdate: Date.now() });
@@ -43,6 +43,7 @@ function wireService() {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  trades.setState(trades.getInitialState());
   orders.setState(orders.getInitialState());
   prices.setState(prices.getInitialState());
 });
@@ -129,6 +130,10 @@ describe('protection and sizing', () => {
     expect(isEntryOrder(mapHyperliquidOrder({ ...stop, reduceOnly: false, isPositionTpsl: false } as any))).toBe(true);
   });
 
+  it('shows the unfilled part of a partially filled order', () => {
+    expect(mapHyperliquidOrder({ oid: 9, coin: symbol, side: 'B', sz: '4', origSz: '10', limitPx: '90' } as any).size).toBe(4);
+  });
+
   it.each(['buyCloud', 'sellCloud'] as const)('caps all five entries at the total %s budget', async action => {
     const { wallet } = wireService();
     wallet.order.mockResolvedValueOnce({ response: { data: {
@@ -157,6 +162,32 @@ describe('protection and sizing', () => {
     expect(toast.success).not.toHaveBeenCalled();
   });
 
+  it('lets cloud stops fill past the trigger and keeps targets at their price', async () => {
+    const { wallet } = wireService();
+    await trades.getState().buyCloud(params).catch(() => {});
+    const [sl, tp] = wallet.order.mock.calls[0][0].orders.slice(-2);
+    expect(sl).toMatchObject({ p: '82.800', t: { trigger: { tpsl: 'sl', triggerPx: '92.000' } } });
+    expect(tp).toMatchObject({ p: '102.00', t: { trigger: { tpsl: 'tp', triggerPx: '102.00' } } });
+  });
+
+  it('keeps closing the remaining positions after one fails', async () => {
+    install();
+    const closePosition = vi.fn(async ({ symbol: coin }: { symbol: string }) => {
+      if (coin === 'ETH') throw new Error('rejected');
+    });
+    trades.setState({ closePosition });
+    await expect(trades.getState().closePositions(['BTC', 'ETH', 'SOL'])).resolves.toEqual(['ETH']);
+    expect(closePosition.mock.calls.map(([call]) => call.symbol)).toEqual(['BTC', 'ETH', 'SOL']);
+  });
+
+  it('stops closing positions when the account changes', async () => {
+    install();
+    const closePosition = vi.fn(async () => { install(); });
+    trades.setState({ closePosition });
+    await expect(trades.getState().closePositions(['BTC', 'ETH'])).resolves.toEqual(['ETH']);
+    expect(closePosition).toHaveBeenCalledOnce();
+  });
+
   it('sends one reduce-only stop modification for the exact order ID', async () => {
     const { service, wallet } = wireService();
     const batchModify = vi.fn().mockResolvedValue(resting);
@@ -164,7 +195,7 @@ describe('protection and sizing', () => {
     await service.modifyStopLoss(42, { coin: symbol, triggerPrice: '95', size: '1', isBuy: false },
       await service.getMetadataCache(symbol));
     expect(batchModify.mock.calls[0][0].modifies).toMatchObject([{
-      oid: 42, order: { r: true, b: false, s: '1', t: { trigger: { tpsl: 'sl', triggerPx: '95' } } },
+      oid: 42, order: { r: true, b: false, p: '85.500', s: '1', t: { trigger: { tpsl: 'sl', triggerPx: '95' } } },
     }]);
     expect(wallet.order).not.toHaveBeenCalled();
   });
@@ -177,6 +208,20 @@ describe('protection and sizing', () => {
     expect(wallet.order.mock.calls[1][0].orders[0].t.limit.tif).toBe('Alo');
   });
 
+  it.each([['buy', '100.50'], ['sell', '99.500']] as const)('prices a desktop market %s to cross the book', async (side, price) => {
+    const { wallet } = wireService();
+    expect(await placeOrder({ symbol, side, size: 1, type: 'market' })).toMatchObject({ ok: true });
+    expect(Number(wallet.order.mock.calls[0][0].orders[0].p)).toBe(Number(price));
+  });
+
+  it('fetches a live price for a desktop market order when the stream has stopped', async () => {
+    const { service, wallet } = wireService();
+    prices.setState({ prices: { BTC: 100 }, lastUpdate: 0 });
+    vi.spyOn(service, 'getAllMids').mockResolvedValue({ BTC: '200' });
+    await placeOrder({ symbol, side: 'buy', size: 1, type: 'market' });
+    expect(Number(wallet.order.mock.calls[0][0].orders[0].p)).toBe(201);
+  });
+
   it('stops placement after failed leverage updates and distinguishes margin modes', async () => {
     const { service, wallet } = wireService();
     wallet.updateLeverage.mockRejectedValueOnce(new Error('leverage rejected'));
@@ -186,6 +231,17 @@ describe('protection and sizing', () => {
     await service.setLeverage(symbol, 2, meta);
     await service.setLeverage(symbol, 2, meta, false);
     expect(wallet.updateLeverage).toHaveBeenCalledTimes(3);
+  });
+
+  it('caps leverage at the maximum for the coin', async () => {
+    const { service, wallet } = wireService();
+    const meta = { coinIndex: 0, sizeDecimals: 3, maxLeverage: 3, timestamp: 0 };
+    await service.setLeverage(symbol, 10, meta);
+    await service.setLeverage(symbol, 10, meta);
+    expect(wallet.updateLeverage.mock.calls).toEqual([[{ asset: 0, isCross: true, leverage: 3 }]]);
+    expect(toast).toHaveBeenCalledOnce();
+    await service.setLeverage(symbol, 2, meta);
+    expect(wallet.updateLeverage).toHaveBeenLastCalledWith({ asset: 0, isCross: true, leverage: 2 });
   });
 
   it('isolates balance caches by service and address', async () => {

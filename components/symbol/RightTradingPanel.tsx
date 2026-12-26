@@ -5,7 +5,7 @@ import CrosshairIcon from '@/components/icons/CrosshairIcon';
 import { useSettingsStore } from '@/stores/useSettingsStore';
 import { useCrosshairStore } from '@/stores/useCrosshairStore';
 import { usePositionStore } from '@/stores/usePositionStore';
-import { formatPnlSchmeckles } from '@/lib/format-utils';
+import { formatPnlSchmeckles, formatPrice } from '@/lib/format-utils';
 import { isTpFor, isSlFor } from '@/lib/utils/order-classification';
 import type { Position } from '@/models/Position';
 import type { Order } from '@/models/Order';
@@ -104,7 +104,7 @@ function RightTradingPanel({
             <div className="flex justify-between">
               <span className="text-primary-muted">ENTRY:</span>
               <span className="text-primary">
-                {position ? position.entryPrice.toFixed(decimals.price) : '---.--'}
+                {position ? formatPrice(position.entryPrice, decimals.price) : '---.--'}
               </span>
             </div>
             <div className="flex justify-between">
